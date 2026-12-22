@@ -1,0 +1,436 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { WorkspaceMode } from "../kernel/types.ts";
+import { resolveRealPath } from "./git-worktree.ts";
+
+export const SandboxModes = {
+  Off: "off",
+  Auto: "auto",
+  Strict: "strict",
+} as const;
+export type SandboxMode = (typeof SandboxModes)[keyof typeof SandboxModes];
+
+export type SandboxBackend = "none" | "macos-seatbelt" | "linux-bwrap";
+
+export class SandboxUnavailableError extends Error {
+  readonly code = "SANDBOX_UNAVAILABLE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SandboxUnavailableError";
+  }
+}
+
+export interface SandboxLaunchConfig {
+  mode: SandboxMode;
+  workspaceMode: WorkspaceMode;
+  rootWorkspace: string;
+  workspacePath: string;
+  stateDir?: string;
+  branchName?: string;
+  platform?: NodeJS.Platform;
+  pathEnv?: string;
+  binaryOverride?: string | null;
+}
+
+export interface SandboxWrappedCommand {
+  program: string;
+  args: string[];
+  sandboxApplied: boolean;
+  backend: SandboxBackend;
+  profile?: string;
+  reason?: string;
+}
+
+export function parseSandboxMode(raw: unknown, fallback: SandboxMode = "auto"): SandboxMode {
+  if (raw === undefined || raw === null || raw === "") {
+    return fallback;
+  }
+  if (raw === "off" || raw === "auto" || raw === "strict") {
+    return raw;
+  }
+  throw new Error(`Invalid sandbox mode '${String(raw)}': expected "off", "auto", or "strict".`);
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findBinary(binaryName: string, pathEnv: string, absoluteFallbacks: string[]): string | undefined {
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, binaryName);
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  for (const fallback of absoluteFallbacks) {
+    if (isExecutableFile(fallback)) {
+      return fallback;
+    }
+  }
+  return undefined;
+}
+
+export function detectSandboxBackend(options?: {
+  platform?: NodeJS.Platform;
+  pathEnv?: string;
+  binaryOverride?: string | null;
+}): { backend: SandboxBackend; binaryPath?: string; reason?: string } {
+  const platform = options?.platform ?? process.platform;
+  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+
+  if (platform === "darwin") {
+    if (options?.binaryOverride === null) {
+      return {
+        backend: "none",
+        reason: "macOS sandbox-exec binary unavailable (override=null)",
+      };
+    }
+    const bin =
+      options?.binaryOverride ??
+      findBinary("sandbox-exec", pathEnv, ["/usr/bin/sandbox-exec"]);
+    if (bin) {
+      return { backend: "macos-seatbelt", binaryPath: bin };
+    }
+    return {
+      backend: "none",
+      reason: "macOS sandbox-exec binary not found at /usr/bin/sandbox-exec or on PATH",
+    };
+  }
+
+  if (platform === "linux") {
+    if (options?.binaryOverride === null) {
+      return {
+        backend: "none",
+        reason: "Linux bwrap binary unavailable (override=null)",
+      };
+    }
+    const bin =
+      options?.binaryOverride ??
+      findBinary("bwrap", pathEnv, ["/usr/bin/bwrap", "/bin/bwrap"]);
+    if (bin) {
+      return { backend: "linux-bwrap", binaryPath: bin };
+    }
+    return {
+      backend: "none",
+      reason: "Linux bwrap (bubblewrap) binary not found on PATH or /usr/bin/bwrap",
+    };
+  }
+
+  return {
+    backend: "none",
+    reason: `No OS write-path sandbox backend supported on platform '${platform}'`,
+  };
+}
+
+function isStrictlyInside(childPath: string, parentPath: string): boolean {
+  const rel = path.relative(parentPath, childPath);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function escapeSeatbeltString(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid path containing control characters for Seatbelt profile: ${JSON.stringify(value)}`);
+  }
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+export interface GitWorktreeWritePaths {
+  gitDir?: string;
+  gitCommonDir?: string;
+  allowSubpaths: string[];
+  allowLiterals: string[];
+}
+
+export function resolveGitWorktreeWritePaths(
+  workspacePath: string,
+  rootWorkspace: string,
+  branchName?: string,
+): GitWorktreeWritePaths {
+  const wsReal = resolveRealPath(workspacePath);
+  const rootReal = resolveRealPath(rootWorkspace);
+  const dotGitPath = path.join(wsReal, ".git");
+
+  if (!fs.existsSync(dotGitPath)) {
+    return { allowSubpaths: [], allowLiterals: [] };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(dotGitPath);
+  } catch {
+    return { allowSubpaths: [], allowLiterals: [] };
+  }
+
+  // Branch clones have their own .git directory inside workspacePath; no writes inside rootWorkspace needed.
+  if (stat.isDirectory()) {
+    return { allowSubpaths: [], allowLiterals: [] };
+  }
+
+  if (!stat.isFile()) {
+    return { allowSubpaths: [], allowLiterals: [] };
+  }
+
+  let rawGitFile = "";
+  try {
+    rawGitFile = fs.readFileSync(dotGitPath, "utf8").trim();
+  } catch {
+    return { allowSubpaths: [], allowLiterals: [] };
+  }
+
+  const match = /^gitdir:\s*(.+)$/.exec(rawGitFile);
+  if (!match) {
+    return { allowSubpaths: [], allowLiterals: [] };
+  }
+
+  const gitDirRaw = match[1].trim();
+  const gitDirResolved = path.isAbsolute(gitDirRaw)
+    ? resolveRealPath(gitDirRaw)
+    : resolveRealPath(path.resolve(wsReal, gitDirRaw));
+
+  let gitCommonDir: string | undefined;
+  const commonDirFile = path.join(gitDirResolved, "commondir");
+  if (fs.existsSync(commonDirFile)) {
+    try {
+      const relCommon = fs.readFileSync(commonDirFile, "utf8").trim();
+      if (relCommon) {
+        gitCommonDir = resolveRealPath(path.resolve(gitDirResolved, relCommon));
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (!gitCommonDir) {
+    const parent = path.dirname(gitDirResolved);
+    if (path.basename(parent) === "worktrees") {
+      gitCommonDir = resolveRealPath(path.dirname(parent));
+    } else {
+      const rootDotGit = path.join(rootReal, ".git");
+      if (fs.existsSync(rootDotGit)) {
+        gitCommonDir = resolveRealPath(rootDotGit);
+      }
+    }
+  }
+
+  const allowSubpaths: string[] = [gitDirResolved];
+  const allowLiterals: string[] = [];
+
+  if (gitCommonDir) {
+    allowSubpaths.push(path.join(gitCommonDir, "objects"));
+
+    const normalizedBranch = branchName?.replace(/^refs\/heads\//, "").trim();
+    if (normalizedBranch) {
+      const refFile = path.join(gitCommonDir, "refs", "heads", normalizedBranch);
+      const logFile = path.join(gitCommonDir, "logs", "refs", "heads", normalizedBranch);
+      if (fs.existsSync(path.dirname(refFile))) {
+        allowLiterals.push(refFile, `${refFile}.lock`);
+      } else if (normalizedBranch.includes("/")) {
+        allowSubpaths.push(path.join(gitCommonDir, "refs", "heads", normalizedBranch.split("/")[0]));
+      } else {
+        allowLiterals.push(refFile, `${refFile}.lock`);
+      }
+      if (fs.existsSync(path.dirname(logFile))) {
+        allowLiterals.push(logFile, `${logFile}.lock`);
+      } else if (normalizedBranch.includes("/")) {
+        allowSubpaths.push(path.join(gitCommonDir, "logs", "refs", "heads", normalizedBranch.split("/")[0]));
+      } else {
+        allowLiterals.push(logFile, `${logFile}.lock`);
+      }
+    } else {
+      allowSubpaths.push(path.join(gitCommonDir, "refs", "heads", "swarm"));
+      allowSubpaths.push(path.join(gitCommonDir, "logs", "refs", "heads", "swarm"));
+    }
+
+    allowLiterals.push(path.join(gitCommonDir, "packed-refs"));
+    allowLiterals.push(path.join(gitCommonDir, "packed-refs.lock"));
+  }
+
+  return {
+    gitDir: gitDirResolved,
+    gitCommonDir,
+    allowSubpaths: Array.from(new Set(allowSubpaths)),
+    allowLiterals: Array.from(new Set(allowLiterals)),
+  };
+}
+
+export function buildMacosSeatbeltProfile(config: SandboxLaunchConfig): string {
+  const rootReal = resolveRealPath(config.rootWorkspace);
+  const wsReal = resolveRealPath(config.workspacePath);
+  const stateDirReal = config.stateDir ? resolveRealPath(config.stateDir) : undefined;
+  const workspacesRoot = stateDirReal ? path.join(stateDirReal, "workspaces") : undefined;
+
+  const lines: string[] = [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-write* (subpath "${escapeSeatbeltString(rootReal)}"))`,
+  ];
+
+  if (config.workspaceMode === "inherit") {
+    if (wsReal !== rootReal && !isStrictlyInside(wsReal, rootReal)) {
+      lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(wsReal)}"))`);
+    }
+    if (
+      stateDirReal &&
+      stateDirReal !== rootReal &&
+      stateDirReal !== wsReal &&
+      (isStrictlyInside(stateDirReal, rootReal) || isStrictlyInside(stateDirReal, wsReal))
+    ) {
+      lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(stateDirReal)}"))`);
+      if (workspacesRoot) {
+        lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(workspacesRoot)}"))`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  // share / branch mode: deny sibling worktrees under stateDir/workspaces, allow assigned workspacePath
+  if (workspacesRoot && isStrictlyInside(wsReal, workspacesRoot)) {
+    lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(workspacesRoot)}"))`);
+  }
+
+  lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(wsReal)}"))`);
+
+  // If stateDir is inside rootWorkspace, keep stateDir/sessions writable (e.g. session JSONL)
+  if (stateDirReal && stateDirReal !== rootReal && isStrictlyInside(stateDirReal, rootReal)) {
+    const sessionsDir = path.join(stateDirReal, "sessions");
+    lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(sessionsDir)}"))`);
+  }
+
+  if (config.workspaceMode === "share") {
+    const gitPaths = resolveGitWorktreeWritePaths(wsReal, rootReal, config.branchName);
+    for (const dir of gitPaths.allowSubpaths) {
+      lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(dir)}"))`);
+    }
+    for (const file of gitPaths.allowLiterals) {
+      lines.push(`(allow file-write* (literal "${escapeSeatbeltString(file)}"))`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function buildLinuxBwrapArgs(
+  config: SandboxLaunchConfig,
+  program: string,
+  args: string[],
+): string[] {
+  const rootReal = resolveRealPath(config.rootWorkspace);
+  const wsReal = resolveRealPath(config.workspacePath);
+  const stateDirReal = config.stateDir ? resolveRealPath(config.stateDir) : undefined;
+  const workspacesRoot = stateDirReal ? path.join(stateDirReal, "workspaces") : undefined;
+
+  const bwrapArgs: string[] = [
+    "--die-with-parent",
+    "--dev-bind",
+    "/",
+    "/",
+    "--ro-bind",
+    rootReal,
+    rootReal,
+  ];
+
+  if (config.workspaceMode === "inherit") {
+    if (wsReal !== rootReal && !isStrictlyInside(wsReal, rootReal)) {
+      bwrapArgs.push("--ro-bind", wsReal, wsReal);
+    }
+    if (
+      stateDirReal &&
+      stateDirReal !== rootReal &&
+      stateDirReal !== wsReal &&
+      (isStrictlyInside(stateDirReal, rootReal) || isStrictlyInside(stateDirReal, wsReal))
+    ) {
+      bwrapArgs.push("--bind", stateDirReal, stateDirReal);
+      if (workspacesRoot && fs.existsSync(workspacesRoot)) {
+        bwrapArgs.push("--ro-bind", workspacesRoot, workspacesRoot);
+      }
+    }
+  } else {
+    if (workspacesRoot && isStrictlyInside(wsReal, workspacesRoot) && fs.existsSync(workspacesRoot)) {
+      bwrapArgs.push("--ro-bind", workspacesRoot, workspacesRoot);
+    }
+
+    bwrapArgs.push("--bind", wsReal, wsReal);
+
+    if (stateDirReal && stateDirReal !== rootReal && isStrictlyInside(stateDirReal, rootReal)) {
+      const sessionsDir = path.join(stateDirReal, "sessions");
+      if (fs.existsSync(sessionsDir)) {
+        bwrapArgs.push("--bind", sessionsDir, sessionsDir);
+      }
+    }
+
+    if (config.workspaceMode === "share") {
+      const gitPaths = resolveGitWorktreeWritePaths(wsReal, rootReal, config.branchName);
+      if (gitPaths.gitCommonDir) {
+        bwrapArgs.push("--bind", gitPaths.gitCommonDir, gitPaths.gitCommonDir);
+      } else if (gitPaths.gitDir) {
+        bwrapArgs.push("--bind", gitPaths.gitDir, gitPaths.gitDir);
+      }
+    }
+  }
+
+  bwrapArgs.push("--", program, ...args);
+  return bwrapArgs;
+}
+
+export function wrapCommandWithSandbox(
+  program: string,
+  args: string[],
+  config?: SandboxLaunchConfig,
+): SandboxWrappedCommand {
+  if (!config || config.mode === "off") {
+    return {
+      program,
+      args,
+      sandboxApplied: false,
+      backend: "none",
+      reason: "sandboxMode is off",
+    };
+  }
+
+  const detected = detectSandboxBackend({
+    platform: config.platform,
+    pathEnv: config.pathEnv,
+    binaryOverride: config.binaryOverride,
+  });
+
+  if (detected.backend === "none" || !detected.binaryPath) {
+    if (config.mode === "strict") {
+      throw new SandboxUnavailableError(
+        `Strict OS sandbox requested but unavailable: ${detected.reason ?? "unknown reason"}`,
+      );
+    }
+    return {
+      program,
+      args,
+      sandboxApplied: false,
+      backend: "none",
+      reason: detected.reason,
+    };
+  }
+
+  if (detected.backend === "macos-seatbelt") {
+    const profile = buildMacosSeatbeltProfile(config);
+    return {
+      program: detected.binaryPath,
+      args: ["-p", profile, "--", program, ...args],
+      sandboxApplied: true,
+      backend: "macos-seatbelt",
+      profile,
+    };
+  }
+
+  const bwrapArgs = buildLinuxBwrapArgs(config, program, args);
+  return {
+    program: detected.binaryPath,
+    args: bwrapArgs,
+    sandboxApplied: true,
+    backend: "linux-bwrap",
+  };
+}

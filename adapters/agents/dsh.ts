@@ -3,9 +3,11 @@ import {
   classifyDriverError,
   formatSpawnFailure,
   resolveToolProgram,
+  resolveTurnSandboxConfig,
   spawnProcess,
   tailText,
   type AgentAdapter,
+  type AgentStreamChunk,
   type AgentTurnInput,
   type AgentTurnOutput,
 } from "./types.ts";
@@ -114,7 +116,54 @@ interface DshJsonlEvent {
   usage?: DshUsageSample;
   reason?: DshTurnReason | null;
   text?: string;
+  delta?: string;
   message?: string;
+  name?: string;
+  toolName?: string;
+  tool?: string;
+}
+
+export function extractDshStreamChunk(line: string): AgentStreamChunk | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  let ev: DshJsonlEvent;
+  try {
+    ev = JSON.parse(trimmed) as DshJsonlEvent;
+  } catch {
+    return null;
+  }
+
+  if (ev.type === "session" && typeof ev.sessionId === "string" && ev.sessionId) {
+    return { kind: "status", phase: "session", text: `session ${ev.sessionId}` };
+  }
+  if (ev.type === "status") {
+    const phase = typeof ev.phase === "string" && ev.phase ? ev.phase : "status";
+    const usageNote = ev.usage
+      ? ` (in=${(ev.usage.inputTokens ?? 0) + (ev.usage.cacheReadTokens ?? 0) + (ev.usage.cacheWriteTokens ?? 0)}, out=${ev.usage.outputTokens ?? 0})`
+      : "";
+    const detail = typeof ev.message === "string" && ev.message ? `${phase}: ${ev.message}` : `${phase}${usageNote}`;
+    return { kind: "step", phase, text: detail };
+  }
+  if (ev.type === "tool" || ev.type === "tool_call" || ev.type === "tool_result") {
+    const label = ev.toolName ?? ev.tool ?? ev.name ?? ev.message ?? ev.text ?? ev.type;
+    return { kind: "tool", phase: ev.type, text: String(label) };
+  }
+  if (ev.type === "text" || ev.type === "text_delta" || ev.type === "delta") {
+    const text = typeof ev.text === "string" ? ev.text : typeof ev.delta === "string" ? ev.delta : "";
+    if (!text) return null;
+    return { kind: "delta", phase: ev.type, text };
+  }
+  if (ev.type === "final") {
+    const summary =
+      typeof ev.text === "string" && ev.text.trim()
+        ? ev.text.trim().slice(0, 300)
+        : (ev.reason?.kind ?? "completed");
+    return { kind: "status", phase: "final", text: summary };
+  }
+  if (ev.type === "error" && typeof ev.message === "string" && ev.message) {
+    return { kind: "status", phase: "error", text: ev.message };
+  }
+  return null;
 }
 
 export function parseDshJsonlOutput(
@@ -260,12 +309,14 @@ export const dshAdapter: AgentAdapter = {
   supportsSameProfileFork: false,
   async runTurn(input: AgentTurnInput): Promise<AgentTurnOutput> {
     const invocation = buildDshInvocation(input);
+    let lineBuf = "";
 
     const res = await spawnProcess({
       program: invocation.program,
       args: invocation.args,
       cwd: input.cwd,
       env: buildTurnEnv(input),
+      sandbox: resolveTurnSandboxConfig(input),
       timeoutMs:
         typeof input.profile.config?.timeoutMs === "number"
           ? input.profile.config.timeoutMs
@@ -274,8 +325,34 @@ export const dshAdapter: AgentAdapter = {
         typeof input.profile.config?.inactivityTimeoutMs === "number"
           ? input.profile.config.inactivityTimeoutMs
           : undefined,
+      onOutput: input.onStream
+        ? (stream, chunk) => {
+            if (stream === "stderr") {
+              if (chunk) input.onStream?.({ kind: "stderr", text: chunk });
+              return;
+            }
+            lineBuf += chunk;
+            let nl = lineBuf.indexOf("\n");
+            while (nl !== -1) {
+              const line = lineBuf.slice(0, nl);
+              lineBuf = lineBuf.slice(nl + 1);
+              const parsed = extractDshStreamChunk(line);
+              if (parsed) {
+                input.onStream?.(parsed);
+              }
+              nl = lineBuf.indexOf("\n");
+            }
+          }
+        : undefined,
       signal: input.signal,
     });
+
+    if (input.onStream && lineBuf.trim()) {
+      const trailing = extractDshStreamChunk(lineBuf);
+      if (trailing) {
+        input.onStream(trailing);
+      }
+    }
 
     if (res.timedOut || res.aborted) {
       const failure = formatSpawnFailure("dsh", res);

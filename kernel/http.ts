@@ -22,6 +22,8 @@ import {
   type TokenUsage,
   type TurnErrorKind,
   type TurnRecord,
+  type TurnStreamEvent,
+  type TurnStreamKind,
   type WorkspaceMode,
 } from "./types.ts";
 import {
@@ -58,6 +60,8 @@ export interface KernelHttpOptions {
   defaultCoordinatorProfile?: string;
   listProfiles?: () => ProfileSummary[];
   renderDashboard?: () => string;
+  maxStreamEventsPerSwarm?: number;
+  watchdogIntervalMs?: number;
 }
 
 export interface RunningKernelServer {
@@ -234,6 +238,62 @@ function parseOptionalLimits(raw: unknown): Partial<SwarmLimits> | undefined {
   return parsed;
 }
 
+const VALID_STREAM_KINDS = new Set<TurnStreamKind>([
+  "status",
+  "step",
+  "tool",
+  "delta",
+  "stdout",
+  "stderr",
+]);
+
+function parseStreamKind(raw: unknown): TurnStreamKind {
+  if (raw === undefined || raw === null || raw === "") return "delta";
+  if (typeof raw === "string" && VALID_STREAM_KINDS.has(raw as TurnStreamKind)) {
+    return raw as TurnStreamKind;
+  }
+  throw new ValidationError(
+    `Invalid stream kind '${String(raw)}': expected status, step, tool, delta, stdout, or stderr.`,
+  );
+}
+
+interface ParsedStreamChunk {
+  kind: TurnStreamKind;
+  phase?: string;
+  text: string;
+  timestampMs?: number;
+}
+
+function parseStreamChunkItem(raw: unknown, indexLabel: string): ParsedStreamChunk {
+  if (!isRecord(raw)) {
+    throw new ValidationError(`Stream chunk ${indexLabel} must be an object.`);
+  }
+  if (typeof raw.text !== "string") {
+    throw new ValidationError(`Field '${indexLabel}.text' must be a string.`);
+  }
+  const kind = parseStreamKind(raw.kind);
+  const phase = optionalString(raw, "phase");
+  const timestampMs =
+    typeof raw.timestampMs === "number" && Number.isFinite(raw.timestampMs) && raw.timestampMs > 0
+      ? Math.floor(raw.timestampMs)
+      : undefined;
+  const text = raw.text.length > 4000 ? raw.text.slice(0, 4000) : raw.text;
+  return { kind, phase, text, timestampMs };
+}
+
+function parseStreamPayload(body: Record<string, unknown>): ParsedStreamChunk[] {
+  if (body.chunks !== undefined) {
+    if (!Array.isArray(body.chunks) || body.chunks.length === 0) {
+      throw new ValidationError("Field 'chunks' must be a non-empty array.");
+    }
+    if (body.chunks.length > 50) {
+      throw new ValidationError("Field 'chunks' cannot exceed 50 items per request.");
+    }
+    return body.chunks.map((item, idx) => parseStreamChunkItem(item, `chunks[${idx}]`));
+  }
+  return [parseStreamChunkItem(body, "body")];
+}
+
 function verifyJobAuth(
   req: IncomingMessage,
   turn: { turnTokenHash: string; workerId?: string },
@@ -318,10 +378,18 @@ export async function startKernelHttpServer(
   const store = options.store;
   const sseClients = new Set<ServerResponse>();
   const waitCleanups = new Set<() => void>();
+  const maxStreamEventsPerSwarm =
+    typeof options.maxStreamEventsPerSwarm === "number" &&
+    Number.isFinite(options.maxStreamEventsPerSwarm) &&
+    options.maxStreamEventsPerSwarm > 0
+      ? Math.floor(options.maxStreamEventsPerSwarm)
+      : 200;
+  const streamBuffers = new Map<string, TurnStreamEvent[]>();
+  const streamSeqBySwarm = new Map<string, number>();
 
-  const unsubscribe = store.subscribe((events: LedgerEvent[]) => {
+  const broadcastSse = (eventName: string, data: unknown): void => {
     if (sseClients.size === 0) return;
-    const payload = `event: ledger\ndata: ${JSON.stringify(events)}\n\n`;
+    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of sseClients) {
       try {
         client.write(payload);
@@ -329,7 +397,80 @@ export async function startKernelHttpServer(
         sseClients.delete(client);
       }
     }
+  };
+
+  const appendTurnStreamEvents = (
+    swarmId: string,
+    turnId: string,
+    memberName: string,
+    chunks: ParsedStreamChunk[],
+  ): { emitted: TurnStreamEvent[]; latestStreamSeq: number } => {
+    let buf = streamBuffers.get(swarmId);
+    if (!buf) {
+      buf = [];
+      streamBuffers.set(swarmId, buf);
+    }
+    let seq = streamSeqBySwarm.get(swarmId) ?? 0;
+    const nowMs = Date.now();
+    const emitted: TurnStreamEvent[] = [];
+
+    for (const chunk of chunks) {
+      seq += 1;
+      const ev: TurnStreamEvent = {
+        seq,
+        swarmId,
+        turnId,
+        memberName,
+        timestampMs: chunk.timestampMs ?? nowMs,
+        kind: chunk.kind,
+        ...(chunk.phase ? { phase: chunk.phase } : {}),
+        text: chunk.text,
+      };
+      buf.push(ev);
+      emitted.push(ev);
+    }
+
+    if (buf.length > maxStreamEventsPerSwarm) {
+      buf.splice(0, buf.length - maxStreamEventsPerSwarm);
+    }
+    streamSeqBySwarm.set(swarmId, seq);
+
+    for (const ev of emitted) {
+      broadcastSse("turn_stream", ev);
+    }
+
+    return { emitted, latestStreamSeq: seq };
+  };
+
+  const unsubscribe = store.subscribe((events: LedgerEvent[]) => {
+    broadcastSse("ledger", events);
   });
+
+  let watchdogTimer: ReturnType<typeof setInterval> | undefined;
+  const watchdogIntervalMs =
+    typeof options.watchdogIntervalMs === "number" &&
+    Number.isFinite(options.watchdogIntervalMs) &&
+    options.watchdogIntervalMs > 0
+      ? Math.floor(options.watchdogIntervalMs)
+      : 0;
+  if (watchdogIntervalMs > 0) {
+    watchdogTimer = setInterval(() => {
+      try {
+        const nowMs = Date.now();
+        const swarmIds = Object.keys(store.getState().swarms);
+        for (const swarmId of swarmIds) {
+          store.dispatch({ type: "ExpireStaleLeases", swarmId }, { nowMs });
+          const fresh = store.getState().swarms[swarmId];
+          if (fresh && fresh.status === "active") {
+            store.dispatch({ type: "CheckQuiescenceStall", swarmId }, { nowMs });
+          }
+        }
+      } catch {
+        // Watchdog tick must never crash the HTTP host
+      }
+    }, watchdogIntervalMs);
+    watchdogTimer.unref?.();
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -555,6 +696,33 @@ export async function startKernelHttpServer(
         return;
       }
 
+      const jobStreamMatch = /^\/v1\/jobs\/([^/]+)\/stream$/.exec(pathname);
+      if (method === "POST" && jobStreamMatch) {
+        const jobId = decodeURIComponent(jobStreamMatch[1]);
+        const body = await readJsonBody(req);
+        const found = findClaimedTurnById(store.getState(), jobId);
+        if (!found) {
+          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
+          return;
+        }
+        const workerId = optionalString(body, "workerId");
+        verifyJobAuth(req, found.turn, workerId);
+        const chunks = parseStreamPayload(body);
+        const { emitted, latestStreamSeq } = appendTurnStreamEvents(
+          found.swarm.swarmId,
+          found.turn.turnId,
+          found.turn.memberName,
+          chunks,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          jobId: found.turn.turnId,
+          accepted: emitted.length,
+          latestStreamSeq,
+        });
+        return;
+      }
+
       const jobCompleteMatch = /^\/v1\/jobs\/([^/]+)\/complete$/.exec(pathname);
       if (method === "POST" && jobCompleteMatch) {
         const jobId = decodeURIComponent(jobCompleteMatch[1]);
@@ -702,6 +870,46 @@ export async function startKernelHttpServer(
           return;
         }
         sendJson(res, 200, swarm);
+        return;
+      }
+
+      const streamsMatch = /^\/v1\/swarms\/([^/]+)\/streams$/.exec(pathname);
+      if (method === "GET" && streamsMatch) {
+        const swarmId = decodeURIComponent(streamsMatch[1]);
+        const swarm = store.getState().swarms[swarmId];
+        if (!swarm) {
+          sendError(res, 404, "SWARM_NOT_FOUND", `Swarm '${swarmId}' not found.`);
+          return;
+        }
+        const sinceParam = parsedUrl.searchParams.get("since");
+        const since = sinceParam !== null ? Number.parseInt(sinceParam, 10) : 0;
+        if (!Number.isInteger(since) || since < 0) {
+          throw new ValidationError("Query parameter 'since' must be a non-negative integer.");
+        }
+        const limitParam = parsedUrl.searchParams.get("limit");
+        const limit = limitParam !== null ? Number.parseInt(limitParam, 10) : undefined;
+        if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+          throw new ValidationError("Query parameter 'limit' must be a positive integer.");
+        }
+        const turnIdFilter = parsedUrl.searchParams.get("turnId")?.trim() || undefined;
+        const memberFilter = parsedUrl.searchParams.get("member")?.trim() || undefined;
+
+        const all = streamBuffers.get(swarmId) ?? [];
+        let filtered = all.filter((ev) => {
+          if (ev.seq <= since) return false;
+          if (turnIdFilter && ev.turnId !== turnIdFilter) return false;
+          if (memberFilter && ev.memberName !== memberFilter) return false;
+          return true;
+        });
+        if (limit !== undefined && filtered.length > limit) {
+          filtered = filtered.slice(filtered.length - limit);
+        }
+        sendJson(res, 200, {
+          ok: true,
+          swarmId,
+          events: filtered,
+          latestStreamSeq: streamSeqBySwarm.get(swarmId) ?? 0,
+        });
         return;
       }
 
@@ -1488,6 +1696,10 @@ export async function startKernelHttpServer(
     port: actualPort,
     url,
     close: async () => {
+      if (watchdogTimer !== undefined) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = undefined;
+      }
       unsubscribe();
       for (const cleanupWait of Array.from(waitCleanups)) {
         cleanupWait();

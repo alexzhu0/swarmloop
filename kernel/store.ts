@@ -13,44 +13,261 @@ import {
 
 export type LedgerListener = (events: LedgerEvent[], state: StoreState) => void;
 
+export const SNAPSHOT_VERSION = 1;
+export const DEFAULT_SNAPSHOT_INTERVAL_EVENTS = 100;
+
+export interface StoreSnapshot {
+  version: number;
+  snapshotSeq: number;
+  state: StoreState;
+  idempotencyKeys: string[];
+}
+
+export interface EventSourcedStoreOptions {
+  snapshotIntervalEvents?: number;
+}
+
+export interface StoreLoadStats {
+  loadedFromSnapshot: boolean;
+  snapshotSeq: number;
+  replayedLedgerEvents: number;
+  fallbackReason?: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } | { ok: false; reason: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "snapshot root is not a JSON object" };
+  }
+  if (raw.version !== SNAPSHOT_VERSION) {
+    return {
+      ok: false,
+      reason: `unsupported snapshot version '${String(raw.version)}' (expected ${SNAPSHOT_VERSION})`,
+    };
+  }
+  if (typeof raw.snapshotSeq !== "number" || !Number.isInteger(raw.snapshotSeq) || raw.snapshotSeq < 0) {
+    return { ok: false, reason: "snapshotSeq must be a non-negative integer" };
+  }
+  if (!isPlainObject(raw.state)) {
+    return { ok: false, reason: "snapshot state is not an object" };
+  }
+  if (
+    typeof raw.state.lastSeq !== "number" ||
+    !Number.isInteger(raw.state.lastSeq) ||
+    raw.state.lastSeq !== raw.snapshotSeq
+  ) {
+    return {
+      ok: false,
+      reason: `snapshot state.lastSeq (${String(raw.state.lastSeq)}) does not match snapshotSeq (${raw.snapshotSeq})`,
+    };
+  }
+  if (!isPlainObject(raw.state.swarms)) {
+    return { ok: false, reason: "snapshot state.swarms is not an object" };
+  }
+  for (const [swarmId, sw] of Object.entries(raw.state.swarms)) {
+    if (
+      !isPlainObject(sw) ||
+      sw.swarmId !== swarmId ||
+      !isPlainObject(sw.members) ||
+      !Array.isArray(sw.board) ||
+      !isPlainObject(sw.cards) ||
+      !isPlainObject(sw.turns)
+    ) {
+      return { ok: false, reason: `snapshot swarm '${swarmId}' has invalid structure` };
+    }
+  }
+  if (!Array.isArray(raw.idempotencyKeys) || !raw.idempotencyKeys.every((k) => typeof k === "string")) {
+    return { ok: false, reason: "snapshot idempotencyKeys must be an array of strings" };
+  }
+  return {
+    ok: true,
+    snapshot: {
+      version: raw.version,
+      snapshotSeq: raw.snapshotSeq,
+      state: raw.state as unknown as StoreState,
+      idempotencyKeys: raw.idempotencyKeys.slice(),
+    },
+  };
+}
+
+const FAST_SEQ_PREFIX_RE = /^\s*\{\s*"seq"\s*:\s*(\d+)\b/;
+
 export class EventSourcedStore {
   readonly stateDir: string;
   readonly ledgerPath: string;
+  readonly snapshotPath: string;
+  readonly snapshotIntervalEvents: number;
   private state: StoreState;
   private events: LedgerEvent[];
+  private eventsHydratedFromStart: boolean;
   private idempotencyIndex: Set<string>;
   private listeners: Set<LedgerListener>;
   private idCounter: number;
+  private lastSnapshotSeq: number;
+  private eventsSinceSnapshot: number;
+  private loadStats: StoreLoadStats;
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, options?: EventSourcedStoreOptions) {
     this.stateDir = path.resolve(stateDir);
     this.ledgerPath = path.join(this.stateDir, "ledger.jsonl");
+    this.snapshotPath = path.join(this.stateDir, "snapshot.json");
+    const rawInterval = options?.snapshotIntervalEvents;
+    this.snapshotIntervalEvents =
+      typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval >= 0
+        ? Math.floor(rawInterval)
+        : DEFAULT_SNAPSHOT_INTERVAL_EVENTS;
     this.state = createInitialStoreState();
     this.events = [];
+    this.eventsHydratedFromStart = true;
     this.idempotencyIndex = new Set();
     this.listeners = new Set();
     this.idCounter = 0;
+    this.lastSnapshotSeq = 0;
+    this.eventsSinceSnapshot = 0;
+    this.loadStats = {
+      loadedFromSnapshot: false,
+      snapshotSeq: 0,
+      replayedLedgerEvents: 0,
+    };
 
     fs.mkdirSync(this.stateDir, { recursive: true });
     this.loadFromDisk();
   }
 
+  private replayFullLedger(fallbackReason?: string): void {
+    this.state = createInitialStoreState();
+    this.events = [];
+    this.eventsHydratedFromStart = true;
+    this.idempotencyIndex = new Set();
+    this.lastSnapshotSeq = 0;
+    this.eventsSinceSnapshot = 0;
+
+    let replayed = 0;
+    if (fs.existsSync(this.ledgerPath)) {
+      const raw = fs.readFileSync(this.ledgerPath, "utf8");
+      const lines = raw.split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const event = JSON.parse(trimmed) as LedgerEvent;
+        this.events.push(event);
+        if (event.idempotencyKey) {
+          this.idempotencyIndex.add(event.idempotencyKey);
+        }
+        this.state = evolve(this.state, event);
+        replayed += 1;
+      }
+    }
+
+    this.eventsSinceSnapshot = replayed;
+    this.loadStats = {
+      loadedFromSnapshot: false,
+      snapshotSeq: 0,
+      replayedLedgerEvents: replayed,
+      ...(fallbackReason ? { fallbackReason } : {}),
+    };
+  }
+
   private loadFromDisk(): void {
-    if (!fs.existsSync(this.ledgerPath)) {
+    if (!fs.existsSync(this.snapshotPath)) {
+      this.replayFullLedger();
       return;
     }
-    const raw = fs.readFileSync(this.ledgerPath, "utf8");
-    const lines = raw.split(/\r?\n/);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const event = JSON.parse(trimmed) as LedgerEvent;
-      this.events.push(event);
-      if (event.idempotencyKey) {
-        this.idempotencyIndex.add(event.idempotencyKey);
+
+    let snapshot: StoreSnapshot;
+    try {
+      const rawSnap = fs.readFileSync(this.snapshotPath, "utf8");
+      const parsed = JSON.parse(rawSnap) as unknown;
+      const validated = validateSnapshot(parsed);
+      if (!validated.ok) {
+        this.replayFullLedger(`invalid snapshot.json: ${validated.reason}`);
+        return;
       }
-      this.state = evolve(this.state, event);
+      snapshot = validated.snapshot;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.replayFullLedger(`failed to read/parse snapshot.json: ${msg}`);
+      return;
     }
+
+    // Boot from snapshot state and replay only tail ledger events with seq > snapshotSeq
+    this.state = snapshot.state;
+    this.events = [];
+    this.eventsHydratedFromStart = snapshot.snapshotSeq === 0;
+    this.idempotencyIndex = new Set(snapshot.idempotencyKeys);
+    this.lastSnapshotSeq = snapshot.snapshotSeq;
+
+    let tailReplayed = 0;
+    let maxLedgerSeq = 0;
+    let sawAnyLedgerLine = false;
+
+    if (fs.existsSync(this.ledgerPath)) {
+      const raw = fs.readFileSync(this.ledgerPath, "utf8");
+      const lines = raw.split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        sawAnyLedgerLine = true;
+
+        const fastMatch = FAST_SEQ_PREFIX_RE.exec(trimmed);
+        if (fastMatch) {
+          const fastSeq = Number.parseInt(fastMatch[1], 10);
+          if (fastSeq > maxLedgerSeq) {
+            maxLedgerSeq = fastSeq;
+          }
+          if (fastSeq <= snapshot.snapshotSeq) {
+            continue;
+          }
+        }
+
+        const event = JSON.parse(trimmed) as LedgerEvent;
+        if (event.seq > maxLedgerSeq) {
+          maxLedgerSeq = event.seq;
+        }
+        if (event.seq <= snapshot.snapshotSeq) {
+          continue;
+        }
+        if (event.seq !== this.state.lastSeq + 1) {
+          this.replayFullLedger(
+            `snapshotSeq ${snapshot.snapshotSeq} inconsistent with tail event seq ${event.seq} (expected ${this.state.lastSeq + 1})`,
+          );
+          return;
+        }
+        this.events.push(event);
+        if (event.idempotencyKey) {
+          this.idempotencyIndex.add(event.idempotencyKey);
+        }
+        try {
+          this.state = evolve(this.state, event);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.replayFullLedger(`tail evolve failed on seq ${event.seq} from snapshot: ${msg}`);
+          return;
+        }
+        tailReplayed += 1;
+      }
+    }
+
+    if (sawAnyLedgerLine && maxLedgerSeq < snapshot.snapshotSeq) {
+      this.replayFullLedger(
+        `snapshotSeq ${snapshot.snapshotSeq} exceeds ledger max seq ${maxLedgerSeq}`,
+      );
+      return;
+    }
+
+    this.eventsSinceSnapshot = tailReplayed;
+    this.loadStats = {
+      loadedFromSnapshot: true,
+      snapshotSeq: snapshot.snapshotSeq,
+      replayedLedgerEvents: tailReplayed,
+    };
+  }
+
+  getLoadStats(): StoreLoadStats {
+    return { ...this.loadStats };
   }
 
   getState(): StoreState {
@@ -58,7 +275,66 @@ export class EventSourcedStore {
   }
 
   getEvents(): readonly LedgerEvent[] {
+    if (!this.eventsHydratedFromStart && fs.existsSync(this.ledgerPath)) {
+      const fullEvents: LedgerEvent[] = [];
+      const raw = fs.readFileSync(this.ledgerPath, "utf8");
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        fullEvents.push(JSON.parse(trimmed) as LedgerEvent);
+      }
+      this.events = fullEvents;
+      this.eventsHydratedFromStart = true;
+    }
     return this.events;
+  }
+
+  writeSnapshot(): StoreSnapshot {
+    const snapshot: StoreSnapshot = {
+      version: SNAPSHOT_VERSION,
+      snapshotSeq: this.state.lastSeq,
+      state: this.state,
+      idempotencyKeys: Array.from(this.idempotencyIndex),
+    };
+    const payload = JSON.stringify(snapshot);
+    const tmpPath = path.join(
+      this.stateDir,
+      `.snapshot.json.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+    );
+
+    try {
+      const fd = fs.openSync(tmpPath, "w");
+      try {
+        fs.writeSync(fd, payload, null, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpPath, this.snapshotPath);
+      try {
+        const dirFd = fs.openSync(this.stateDir, "r");
+        try {
+          fs.fsyncSync(dirFd);
+        } finally {
+          fs.closeSync(dirFd);
+        }
+      } catch {
+        // Directory fsync is best-effort on filesystems/platforms that disallow it
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+
+    this.lastSnapshotSeq = snapshot.snapshotSeq;
+    this.eventsSinceSnapshot = 0;
+    return snapshot;
   }
 
   subscribe(listener: LedgerListener): () => void {
@@ -99,6 +375,15 @@ export class EventSourcedStore {
         this.idempotencyIndex.add(ev.idempotencyKey);
       }
       this.state = evolve(this.state, ev);
+    }
+
+    this.eventsSinceSnapshot += produced.length;
+    if (
+      this.snapshotIntervalEvents > 0 &&
+      this.eventsSinceSnapshot >= this.snapshotIntervalEvents &&
+      this.state.lastSeq > this.lastSnapshotSeq
+    ) {
+      this.writeSnapshot();
     }
 
     for (const listener of this.listeners) {

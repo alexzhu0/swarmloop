@@ -48,6 +48,25 @@ export type TurnErrorKind =
   | "timeout"
   | "fatal_crash";
 
+export type TurnStreamKind =
+  | "status"
+  | "step"
+  | "tool"
+  | "delta"
+  | "stdout"
+  | "stderr";
+
+export interface TurnStreamEvent {
+  seq: number;
+  swarmId: string;
+  turnId: string;
+  memberName: string;
+  timestampMs: number;
+  kind: TurnStreamKind;
+  phase?: string;
+  text: string;
+}
+
 export interface SessionRef {
   profile: string;
   sessionId: string;

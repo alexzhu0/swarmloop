@@ -1,8 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import type { SessionRef, TokenUsage, TurnErrorKind } from "../../kernel/types.ts";
+import type {
+  SessionRef,
+  TokenUsage,
+  TurnErrorKind,
+  TurnStreamKind,
+  WorkspaceMode,
+} from "../../kernel/types.ts";
+import {
+  parseSandboxMode,
+  wrapCommandWithSandbox,
+  type SandboxLaunchConfig,
+  type SandboxMode,
+} from "../../workspace/sandbox.ts";
 
 const AGENTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -19,6 +32,12 @@ export interface RuntimeProfile {
   cooldownMs?: number;
 }
 
+export interface AgentStreamChunk {
+  kind: TurnStreamKind;
+  phase?: string;
+  text: string;
+}
+
 export interface AgentTurnInput {
   swarmId: string;
   turnId: string;
@@ -26,6 +45,10 @@ export interface AgentTurnInput {
   role: "coordinator" | "worker";
   profile: RuntimeProfile;
   cwd: string;
+  rootWorkspace?: string;
+  workspaceMode?: WorkspaceMode;
+  branchName?: string;
+  sandboxMode?: SandboxMode;
   stateDir: string;
   prompt: string;
   contextFile: string;
@@ -35,6 +58,7 @@ export interface AgentTurnInput {
   sessionRef: SessionRef | null;
   sessionRotationCount?: number;
   forkSessionRef?: SessionRef | null;
+  onStream?: (chunk: AgentStreamChunk) => void;
   signal?: AbortSignal;
 }
 
@@ -114,6 +138,33 @@ export function killProcessGroup(child: ChildProcess, graceMs = 3_000): () => vo
   };
 }
 
+export function resolveTurnSandboxConfig(input: AgentTurnInput): SandboxLaunchConfig | undefined {
+  const mode =
+    input.sandboxMode ??
+    parseSandboxMode(input.profile.config?.sandboxMode, "off");
+  if (mode === "off") return undefined;
+  const rootWorkspace = input.rootWorkspace ?? (input.workspaceMode === "inherit" ? input.cwd : undefined);
+  if (!rootWorkspace) return undefined;
+  return {
+    mode,
+    workspaceMode: input.workspaceMode ?? "inherit",
+    rootWorkspace,
+    workspacePath: input.cwd,
+    stateDir: input.stateDir,
+    branchName: input.branchName,
+  };
+}
+
+export function createRawStreamForwarder(
+  onStream?: (chunk: AgentStreamChunk) => void,
+): ((stream: "stdout" | "stderr", chunk: string) => void) | undefined {
+  if (!onStream) return undefined;
+  return (stream, chunk) => {
+    if (!chunk) return;
+    onStream({ kind: stream, text: chunk });
+  };
+}
+
 export function spawnProcess(params: {
   program: string;
   args: string[];
@@ -123,11 +174,25 @@ export function spawnProcess(params: {
   timeoutMs?: number;
   inactivityTimeoutMs?: number;
   killGraceMs?: number;
+  sandbox?: SandboxLaunchConfig;
   onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
   signal?: AbortSignal;
 }): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(params.program, params.args, {
+    let launchProgram = params.program;
+    let launchArgs = params.args;
+    if (params.sandbox) {
+      try {
+        const wrapped = wrapCommandWithSandbox(params.program, params.args, params.sandbox);
+        launchProgram = wrapped.program;
+        launchArgs = wrapped.args;
+      } catch (err) {
+        reject(err);
+        return;
+      }
+    }
+
+    const child = spawn(launchProgram, launchArgs, {
       cwd: params.cwd,
       env: params.env,
       shell: false,
@@ -137,6 +202,8 @@ export function spawnProcess(params: {
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    const stdoutDecoder = params.onOutput ? new StringDecoder("utf8") : undefined;
+    const stderrDecoder = params.onOutput ? new StringDecoder("utf8") : undefined;
     let settled = false;
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
     let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
@@ -208,12 +275,18 @@ export function spawnProcess(params: {
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutChunks.push(chunk);
       resetInactivityTimer();
-      params.onOutput?.("stdout", chunk.toString("utf8"));
+      if (params.onOutput && stdoutDecoder) {
+        const decoded = stdoutDecoder.write(chunk);
+        if (decoded) params.onOutput("stdout", decoded);
+      }
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderrChunks.push(chunk);
       resetInactivityTimer();
-      params.onOutput?.("stderr", chunk.toString("utf8"));
+      if (params.onOutput && stderrDecoder) {
+        const decoded = stderrDecoder.write(chunk);
+        if (decoded) params.onOutput("stderr", decoded);
+      }
     });
 
     child.on("error", (err) => {
@@ -227,6 +300,12 @@ export function spawnProcess(params: {
       if (settled) return;
       settled = true;
       cleanup();
+      if (params.onOutput) {
+        const remOut = stdoutDecoder?.end();
+        if (remOut) params.onOutput("stdout", remOut);
+        const remErr = stderrDecoder?.end();
+        if (remErr) params.onOutput("stderr", remErr);
+      }
       resolve({
         code,
         signal: sig,

@@ -10,6 +10,7 @@ import { SwarmHttpClient } from "../protocol/client.ts";
 import { renderDashboardHtml } from "../ui/dashboard.ts";
 import { SwarmPullWorker } from "../worker/pull-worker.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
+import { parseSandboxMode } from "../workspace/sandbox.ts";
 import { runDemo } from "./demo.ts";
 import { startMcpStdioServer } from "./mcp.ts";
 
@@ -82,8 +83,8 @@ function printHelp(): void {
   console.log(`swarmloop — Cross-Architecture Portable Multi-Agent Swarm Kernel
 
 Usage:
-  swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--no-supervisor]
-  swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
+  swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]
+  swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
   swarmloop demo
   swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh]
   swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
@@ -141,9 +142,35 @@ export async function runCli(argv: string[]): Promise<void> {
         path.join(os.homedir(), ".swarmloop");
       const profilesFile = getStr(flags, "profiles");
       const defaultCoordinator = getStr(flags, "coordinator") ?? "pi";
+      const sandboxMode = parseSandboxMode(
+        getStr(flags, "sandbox") ?? process.env.SWARMLOOP_SANDBOX_MODE,
+        "auto",
+      );
+      const snapshotIntervalRaw =
+        getStr(flags, "snapshot-interval") ?? process.env.SWARMLOOP_SNAPSHOT_INTERVAL;
+      let snapshotIntervalEvents: number | undefined;
+      if (snapshotIntervalRaw !== undefined) {
+        const trimmed = snapshotIntervalRaw.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          throw new Error(`Invalid integer value for --snapshot-interval: '${snapshotIntervalRaw}'`);
+        }
+        snapshotIntervalEvents = Number.parseInt(trimmed, 10);
+      }
+      const noSupervisor = flags["no-supervisor"] === true;
+      const watchdogRaw = getStr(flags, "watchdog-ms") ?? process.env.SWARMLOOP_WATCHDOG_MS;
+      let watchdogIntervalMs: number;
+      if (watchdogRaw !== undefined) {
+        const trimmed = watchdogRaw.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          throw new Error(`Invalid integer value for --watchdog-ms: '${watchdogRaw}'`);
+        }
+        watchdogIntervalMs = Number.parseInt(trimmed, 10);
+      } else {
+        watchdogIntervalMs = noSupervisor ? 1000 : 0;
+      }
 
       const registry = loadDefaultRegistry(stateDir, profilesFile);
-      const store = new EventSourcedStore(stateDir);
+      const store = new EventSourcedStore(stateDir, { snapshotIntervalEvents });
       const channels: ChannelNotifier[] = [
         new DesktopChannel({ enabled: flags["no-desktop"] !== true }),
       ];
@@ -165,25 +192,30 @@ export async function runCli(argv: string[]): Promise<void> {
             description: p.description,
           })),
         renderDashboard: renderDashboardHtml,
+        watchdogIntervalMs,
       });
 
-      const supervisor =
-        flags["no-supervisor"] === true
-          ? null
-          : new SwarmSupervisor({
-              store,
-              registry,
-              apiUrl: server.url,
-              channels,
-              onLog: (msg) => console.error(`[swarmloop] ${msg}`),
-            });
+      const supervisor = noSupervisor
+        ? null
+        : new SwarmSupervisor({
+            store,
+            registry,
+            apiUrl: server.url,
+            sandboxMode,
+            channels,
+            onLog: (msg) => console.error(`[swarmloop] ${msg}`),
+          });
       supervisor?.start();
 
       console.log(`Swarmloop kernel + dashboard running at ${server.url}`);
       console.log(`State ledger : ${store.ledgerPath}`);
       console.log(`Profiles     : ${registry.list().map((p) => p.id).join(", ")}`);
+      console.log(`Sandbox mode : ${sandboxMode}`);
       if (!supervisor) {
         console.log(`Supervisor   : disabled (connect remote workers via 'swarmloop worker --api ${server.url}')`);
+        console.log(
+          `Watchdog     : ${watchdogIntervalMs > 0 ? `enabled (${watchdogIntervalMs}ms interval)` : "disabled"}`,
+        );
       }
 
       const shutdown = async () => {
@@ -232,6 +264,11 @@ export async function runCli(argv: string[]): Promise<void> {
         return n;
       };
 
+      const sandboxMode = parseSandboxMode(
+        getStr(flags, "sandbox") ?? process.env.SWARMLOOP_SANDBOX_MODE,
+        "auto",
+      );
+
       const worker = new SwarmPullWorker({
         apiUrl,
         registry,
@@ -244,6 +281,7 @@ export async function runCli(argv: string[]): Promise<void> {
         pollIntervalMs: parseOptionalInt("poll-ms", 1),
         leaseMs: parseOptionalInt("lease-ms", 1),
         heartbeatIntervalMs: parseOptionalInt("heartbeat-ms", 0),
+        sandboxMode,
         keepProcessAlive: true,
         onLog: (msg) => console.error(`[swarmloop-worker] ${msg}`),
       });
@@ -251,6 +289,7 @@ export async function runCli(argv: string[]): Promise<void> {
       worker.start();
       console.log(`Swarmloop HTTP pull-worker '${worker.workerId}' connected to ${apiUrl}`);
       console.log(`Profiles     : ${registry.list().map((p) => p.id).join(", ")}`);
+      console.log(`Sandbox mode : ${sandboxMode}`);
 
       const shutdown = async () => {
         console.log(`\nShutting down pull-worker '${worker.workerId}'...`);

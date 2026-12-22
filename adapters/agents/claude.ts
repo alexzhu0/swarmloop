@@ -1,6 +1,8 @@
 import {
   buildTurnEnv,
+  createRawStreamForwarder,
   formatSpawnFailure,
+  resolveTurnSandboxConfig,
   spawnProcess,
   type AgentAdapter,
   type AgentTurnInput,
@@ -72,11 +74,13 @@ export const claudeAdapter: AgentAdapter = {
       args: invocation.args,
       cwd: input.cwd,
       env: buildTurnEnv(input),
+      sandbox: resolveTurnSandboxConfig(input),
       timeoutMs: typeof input.profile.config?.timeoutMs === "number" ? input.profile.config.timeoutMs : 600_000,
       inactivityTimeoutMs:
         typeof input.profile.config?.inactivityTimeoutMs === "number"
           ? input.profile.config.inactivityTimeoutMs
           : undefined,
+      onOutput: createRawStreamForwarder(input.onStream),
       signal: input.signal,
     });
 

@@ -8,6 +8,8 @@ import type {
   SwarmState,
   TokenUsage,
   TurnErrorKind,
+  TurnStreamEvent,
+  TurnStreamKind,
   WorkspaceMode,
 } from "../kernel/types.ts";
 
@@ -57,6 +59,20 @@ export interface ClaimedJob {
   handoffMode: HandoffMode;
   triggerPostSeqs: number[];
   unreadPosts: BoardPost[];
+}
+
+export interface StreamChunkInput {
+  kind?: TurnStreamKind;
+  phase?: string;
+  text: string;
+  timestampMs?: number;
+}
+
+export interface SwarmStreamsResponse {
+  ok: boolean;
+  swarmId: string;
+  events: TurnStreamEvent[];
+  latestStreamSeq: number;
 }
 
 export interface ClaimJobResponse {
@@ -155,6 +171,22 @@ export class SwarmHttpClient {
     return this.request("GET", `/v1/swarms/${encodeURIComponent(swarmId)}`);
   }
 
+  getSwarmStreams(
+    swarmId: string,
+    options?: { turnId?: string; member?: string; since?: number; limit?: number },
+  ): Promise<SwarmStreamsResponse> {
+    const params = new URLSearchParams();
+    if (options?.turnId) params.set("turnId", options.turnId);
+    if (options?.member) params.set("member", options.member);
+    if (options?.since !== undefined) params.set("since", String(options.since));
+    if (options?.limit !== undefined) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return this.request(
+      "GET",
+      `/v1/swarms/${encodeURIComponent(swarmId)}/streams${qs ? `?${qs}` : ""}`,
+    );
+  }
+
   getWhy(swarmId: string, turnId?: string): Promise<{ text: string }> {
     const query = turnId ? `?turnId=${encodeURIComponent(turnId)}` : "";
     return this.request("GET", `/v1/swarms/${encodeURIComponent(swarmId)}/why${query}`);
@@ -224,6 +256,24 @@ export class SwarmHttpClient {
     input?: { workerId?: string; leaseMs?: number },
   ): Promise<{ ok: boolean; jobId: string; leaseExpiresAtMs: number }> {
     return this.request("POST", `/v1/jobs/${encodeURIComponent(jobId)}/heartbeat`, input ?? {});
+  }
+
+  streamJob(
+    jobId: string,
+    input:
+      | {
+          workerId?: string;
+          kind?: TurnStreamKind;
+          phase?: string;
+          text: string;
+          timestampMs?: number;
+        }
+      | {
+          workerId?: string;
+          chunks: StreamChunkInput[];
+        },
+  ): Promise<{ ok: boolean; jobId: string; accepted: number; latestStreamSeq: number }> {
+    return this.request("POST", `/v1/jobs/${encodeURIComponent(jobId)}/stream`, input);
   }
 
   completeJob(

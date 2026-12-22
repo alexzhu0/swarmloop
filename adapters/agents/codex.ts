@@ -1,8 +1,10 @@
 import {
   buildTurnEnv,
   formatSpawnFailure,
+  resolveTurnSandboxConfig,
   spawnProcess,
   type AgentAdapter,
+  type AgentStreamChunk,
   type AgentTurnInput,
   type AgentTurnOutput,
 } from "./types.ts";
@@ -71,24 +73,106 @@ export function parseCodexJsonlOutput(
   };
 }
 
+export function extractCodexStreamChunk(line: string): AgentStreamChunk | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  let ev: {
+    type?: string;
+    thread_id?: string;
+    session_id?: string;
+    message?: string;
+    item?: { type?: string; text?: string; command?: string; name?: string; status?: string };
+    usage?: { input_tokens?: number; output_tokens?: number };
+  };
+  try {
+    ev = JSON.parse(trimmed) as typeof ev;
+  } catch {
+    return null;
+  }
+
+  if (ev.type === "thread.started") {
+    const tid = ev.thread_id ?? ev.session_id ?? "";
+    return { kind: "status", phase: "thread.started", text: tid ? `thread ${tid}` : "thread started" };
+  }
+  if (ev.type === "turn.started" || ev.type === "turn.completed" || ev.type === "turn.failed") {
+    const usageText = ev.usage
+      ? ` (in=${ev.usage.input_tokens ?? 0}, out=${ev.usage.output_tokens ?? 0})`
+      : "";
+    return { kind: "step", phase: ev.type, text: `${ev.type}${usageText}` };
+  }
+  if (ev.item) {
+    const itemType = ev.item.type ?? ev.type ?? "item";
+    if (itemType === "agent_message" && typeof ev.item.text === "string" && ev.item.text) {
+      return { kind: "delta", phase: ev.type ?? "agent_message", text: ev.item.text };
+    }
+    if (itemType === "reasoning" && typeof ev.item.text === "string" && ev.item.text) {
+      return { kind: "step", phase: "reasoning", text: ev.item.text };
+    }
+    if (
+      itemType === "command_execution" ||
+      itemType === "tool_call" ||
+      itemType === "mcp_tool_call" ||
+      itemType === "file_change"
+    ) {
+      const detail = ev.item.command ?? ev.item.name ?? ev.item.text ?? itemType;
+      return { kind: "tool", phase: itemType, text: detail };
+    }
+    if (typeof ev.item.text === "string" && ev.item.text) {
+      return { kind: "step", phase: itemType, text: ev.item.text };
+    }
+  }
+  if (ev.type === "error" && typeof ev.message === "string" && ev.message) {
+    return { kind: "status", phase: "error", text: ev.message };
+  }
+  return null;
+}
+
 export const codexAdapter: AgentAdapter = {
   driver: "codex",
   supportsSameProfileFork: false,
   async runTurn(input: AgentTurnInput): Promise<AgentTurnOutput> {
     const invocation = buildCodexInvocation(input);
+    let lineBuf = "";
 
     const res = await spawnProcess({
       program: invocation.program,
       args: invocation.args,
       cwd: input.cwd,
       env: buildTurnEnv(input),
+      sandbox: resolveTurnSandboxConfig(input),
       timeoutMs: typeof input.profile.config?.timeoutMs === "number" ? input.profile.config.timeoutMs : 600_000,
       inactivityTimeoutMs:
         typeof input.profile.config?.inactivityTimeoutMs === "number"
           ? input.profile.config.inactivityTimeoutMs
           : undefined,
+      onOutput: input.onStream
+        ? (stream, chunk) => {
+            if (stream === "stderr") {
+              if (chunk) input.onStream?.({ kind: "stderr", text: chunk });
+              return;
+            }
+            lineBuf += chunk;
+            let nl = lineBuf.indexOf("\n");
+            while (nl !== -1) {
+              const line = lineBuf.slice(0, nl);
+              lineBuf = lineBuf.slice(nl + 1);
+              const parsed = extractCodexStreamChunk(line);
+              if (parsed) {
+                input.onStream?.(parsed);
+              }
+              nl = lineBuf.indexOf("\n");
+            }
+          }
+        : undefined,
       signal: input.signal,
     });
+
+    if (input.onStream && lineBuf.trim()) {
+      const trailing = extractCodexStreamChunk(lineBuf);
+      if (trailing) {
+        input.onStream(trailing);
+      }
+    }
 
     if (res.code !== 0 || res.timedOut || res.aborted) {
       const failure = formatSpawnFailure("codex", res);

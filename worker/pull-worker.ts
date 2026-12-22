@@ -12,6 +12,8 @@ import {
   writeTurnContextFile,
 } from "../protocol/receipt.ts";
 import { getWorkspaceGitSummary } from "../workspace/git-worktree.ts";
+import type { SandboxMode } from "../workspace/sandbox.ts";
+import { TurnStreamPublisher } from "./stream-publisher.ts";
 
 export interface PullWorkerOptions {
   apiUrl: string;
@@ -31,6 +33,7 @@ export interface PullWorkerOptions {
   crashBackoffMs?: number;
   maxCrashRetries?: number;
   maxStopHookRetries?: number;
+  sandboxMode?: SandboxMode;
   keepProcessAlive?: boolean;
   onLog?: (msg: string) => void;
   onHeartbeat?: (info: { jobId: string; leaseExpiresAtMs: number }) => void;
@@ -107,6 +110,7 @@ export class SwarmPullWorker {
   private readonly crashBackoffMs: number;
   private readonly maxCrashRetries: number;
   private readonly maxStopHookRetries: number;
+  private readonly sandboxMode: SandboxMode;
   private readonly keepProcessAlive: boolean;
   private readonly onLog: (msg: string) => void;
   private readonly onHeartbeat?: (info: { jobId: string; leaseExpiresAtMs: number }) => void;
@@ -153,6 +157,7 @@ export class SwarmPullWorker {
     this.crashBackoffMs = options.crashBackoffMs ?? 5_000;
     this.maxCrashRetries = options.maxCrashRetries ?? 2;
     this.maxStopHookRetries = options.maxStopHookRetries ?? 2;
+    this.sandboxMode = options.sandboxMode ?? "auto";
     this.keepProcessAlive = options.keepProcessAlive ?? false;
     this.onLog = options.onLog ?? (() => {});
     this.onHeartbeat = options.onHeartbeat;
@@ -415,6 +420,16 @@ export class SwarmPullWorker {
     const controller = entry.controller;
     const signal = controller.signal;
     const jobClient = new SwarmHttpClient({ apiUrl: this.apiUrl, token: job.turnToken });
+    const streamPublisher = new TurnStreamPublisher({
+      client: jobClient,
+      jobId: job.jobId,
+      workerId: this.workerId,
+      onError: (err) => {
+        this.onLog(
+          `job ${job.jobId} stream error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      },
+    });
 
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
     let heartbeatInFlight = false;
@@ -516,6 +531,10 @@ export class SwarmPullWorker {
         role: member.role,
         profile,
         cwd: job.workspacePath,
+        rootWorkspace: swarm.rootWorkspace,
+        workspaceMode: member.workspaceMode,
+        branchName: member.branchName,
+        sandboxMode: this.sandboxMode,
         stateDir: this.stateDir,
         prompt,
         contextFile,
@@ -525,6 +544,7 @@ export class SwarmPullWorker {
         sessionRef: member.sessionRef,
         sessionRotationCount: member.sessionRotationCount,
         forkSessionRef,
+        onStream: (chunk) => streamPublisher.push(chunk),
         signal,
       });
 
@@ -534,6 +554,8 @@ export class SwarmPullWorker {
         }
         return;
       }
+
+      await streamPublisher.flush();
 
       if (output.error) {
         const classified =
@@ -717,6 +739,7 @@ export class SwarmPullWorker {
         );
       }
     } finally {
+      streamPublisher.stop();
       if (heartbeatTimer !== undefined) {
         clearInterval(heartbeatTimer);
       }

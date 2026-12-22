@@ -166,6 +166,57 @@ export function renderDashboardHtml(): string {
     }
     .mini-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
     .mini-actions button { padding: 3px 8px; font-size: 11px; }
+    .live-stream-panel {
+      border-bottom: 1px solid var(--border);
+      background: rgba(79, 156, 255, 0.06);
+      padding: 8px 12px;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .live-stream-panel.active { display: flex; }
+    .live-stream-header {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--accent);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .live-stream-card {
+      background: rgba(7, 11, 19, 0.85);
+      border: 1px solid rgba(79, 156, 255, 0.35);
+      border-radius: 8px;
+      padding: 6px 8px;
+    }
+    .live-stream-output {
+      margin-top: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.4;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 76px;
+      overflow-y: auto;
+    }
+    .roster-live {
+      margin-top: 6px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: rgba(79, 156, 255, 0.09);
+      border: 1px solid rgba(79, 156, 255, 0.3);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #bfdbfe;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 54px;
+      overflow: hidden;
+    }
     @media (max-width: 980px) {
       main { grid-template-columns: 1fr; overflow-y: auto; }
     }
@@ -200,6 +251,7 @@ export function renderDashboardHtml(): string {
         <span id="boardCount">0 posts</span>
       </div>
       <div class="channel-bar" id="channelFilterBar"></div>
+      <div class="live-stream-panel" id="liveStreamPanel"></div>
       <div class="scroll" id="boardList"></div>
       <div class="composer">
         <select id="postChannel"></select>
@@ -226,6 +278,7 @@ export function renderDashboardHtml(): string {
     let profiles = [];
     let selectedSwarmId = null;
     let selectedChannel = "all";
+    let streamsByTurn = {};
 
     const $ = (id) => document.getElementById(id);
 
@@ -251,13 +304,124 @@ export function renderDashboardHtml(): string {
       return json;
     }
 
+    function ingestStreamEvent(ev) {
+      if (!ev || !ev.turnId) return;
+      let list = streamsByTurn[ev.turnId];
+      if (!list) {
+        list = [];
+        streamsByTurn[ev.turnId] = list;
+      }
+      if (list.length > 0 && list[list.length - 1].seq >= ev.seq) {
+        return;
+      }
+      list.push(ev);
+      if (list.length > 60) {
+        list.splice(0, list.length - 60);
+      }
+    }
+
+    function summarizeTurnStream(turnId) {
+      const events = streamsByTurn[turnId] || [];
+      if (events.length === 0) return null;
+      const latest = events[events.length - 1];
+      let textBuf = "";
+      for (const item of events) {
+        if (item.kind === "delta" || item.kind === "stdout") {
+          textBuf += item.text;
+        } else {
+          const tag = "[" + (item.phase || item.kind) + "] " + item.text;
+          textBuf += (textBuf && !textBuf.endsWith("\\n") ? "\\n" : "") + tag + "\\n";
+        }
+      }
+      const trimmed = textBuf.trim();
+      const tail = trimmed.length > 360 ? "…" + trimmed.slice(trimmed.length - 360) : trimmed;
+      return {
+        latestKind: latest.kind,
+        latestPhase: latest.phase || latest.kind,
+        count: events.length,
+        tail,
+        memberName: latest.memberName,
+        timestampMs: latest.timestampMs,
+      };
+    }
+
+    function renderLiveStreams() {
+      const panel = $("liveStreamPanel");
+      const swarm = selectedSwarmId ? state.swarms[selectedSwarmId] : null;
+      if (!swarm) {
+        panel.classList.remove("active");
+        panel.innerHTML = "";
+        return;
+      }
+
+      const workingTurns = Object.values(swarm.members)
+        .filter((m) => m.state === "working" && m.activeTurnId)
+        .map((m) => ({ memberName: m.name, turnId: m.activeTurnId, profile: m.profile }));
+
+      const activeEntries = [];
+      for (const wt of workingTurns) {
+        const summary = summarizeTurnStream(wt.turnId);
+        activeEntries.push({
+          memberName: wt.memberName,
+          turnId: wt.turnId,
+          profile: wt.profile,
+          summary,
+        });
+        const rosterBox = document.querySelector('[data-live-turn="' + wt.turnId + '"]');
+        if (rosterBox) {
+          rosterBox.textContent = summary
+            ? "[" + summary.latestPhase + "] " + (summary.tail || "streaming...")
+            : "running turn (awaiting output)...";
+        }
+      }
+
+      if (activeEntries.length === 0) {
+        panel.classList.remove("active");
+        panel.innerHTML = "";
+        return;
+      }
+
+      panel.classList.add("active");
+      panel.innerHTML =
+        '<div class="live-stream-header"><span>Live Turn Stream</span><span>' + activeEntries.length + " active</span></div>" +
+        activeEntries.map((entry) => {
+          const badge = entry.summary
+            ? '<span class="pill working">' + esc(entry.summary.latestPhase) + " · " + entry.summary.count + " chunks</span>"
+            : '<span class="pill working">running</span>';
+          const output = entry.summary && entry.summary.tail
+            ? esc(entry.summary.tail)
+            : "Waiting for live stream chunks...";
+          return '<div class="live-stream-card">' +
+            '<div class="row"><strong>@' + esc(entry.memberName) + '</strong>' + badge + '</div>' +
+            '<div class="live-stream-output">' + output + '</div>' +
+            '</div>';
+        }).join("");
+    }
+
+    async function loadSwarmStreams(swarmId) {
+      if (!swarmId) return;
+      try {
+        const res = await api("GET", "/v1/swarms/" + encodeURIComponent(swarmId) + "/streams?limit=80");
+        streamsByTurn = {};
+        for (const ev of (res.events || [])) {
+          ingestStreamEvent(ev);
+        }
+      } catch {
+        // ignore transient stream fetch errors
+      }
+    }
+
     async function refresh() {
+      const prevSwarmId = selectedSwarmId;
       state = await api("GET", "/v1/state");
       const profRes = await api("GET", "/v1/profiles");
       profiles = profRes.profiles || [];
       const ids = Object.keys(state.swarms || {});
       if (!selectedSwarmId || !state.swarms[selectedSwarmId]) {
         selectedSwarmId = ids[ids.length - 1] || null;
+      }
+      if (selectedSwarmId && (selectedSwarmId !== prevSwarmId || Object.keys(streamsByTurn).length === 0)) {
+        await loadSwarmStreams(selectedSwarmId);
       }
       render();
     }
@@ -315,11 +479,19 @@ export function renderDashboardHtml(): string {
           ? '<button onclick="openSwitchModal(\\'' + esc(m.name) + '\\')">Switch Profile</button>'
           : "";
         const chBadges = (m.channels || []).filter((c) => c !== "main").map((c) => '<span class="pill channel">#' + esc(c) + "</span>").join(" ");
+        const liveBox = m.state === "working" && m.activeTurnId
+          ? (() => {
+              const s = summarizeTurnStream(m.activeTurnId);
+              const txt = s ? "[" + s.latestPhase + "] " + (s.tail || "streaming...") : "running turn (awaiting output)...";
+              return '<div class="roster-live" data-live-turn="' + esc(m.activeTurnId) + '">' + esc(txt) + "</div>";
+            })()
+          : "";
         return '<div class="card">' +
           '<div class="row"><strong>@' + esc(m.name) + '</strong><span class="pill ' + esc(m.state) + '">' + esc(m.state) + '</span></div>' +
           '<div class="meta"><span class="pill profile">' + esc(m.profile) + (m.model ? "/" + esc(m.model) : "") + '</span> ' +
           esc(m.workspaceMode) + branchLine + (chBadges ? " " + chBadges : "") + '</div>' +
           '<div class="meta">turns: ' + m.turnCount + ' · cursor: #' + m.boardCursor + '</div>' +
+          liveBox +
           '<div class="mini-actions">' + switchBtn + diffBtn + killBtns + '</div>' +
           '</div>';
       }).join("");
@@ -358,6 +530,8 @@ export function renderDashboardHtml(): string {
               '</div>';
           }).join("")
         : '<div class="meta">No pending approval cards. Agents work silently until human judgment is required.</div>';
+
+      renderLiveStreams();
     }
 
     function openModal(html) {
@@ -423,7 +597,15 @@ export function renderDashboardHtml(): string {
       render();
     };
 
-    $("swarmSelect").addEventListener("change", (e) => { selectedSwarmId = e.target.value; selectedChannel = "all"; render(); });
+    $("swarmSelect").addEventListener("change", async (e) => {
+      selectedSwarmId = e.target.value;
+      selectedChannel = "all";
+      streamsByTurn = {};
+      if (selectedSwarmId) {
+        await loadSwarmStreams(selectedSwarmId);
+      }
+      render();
+    });
 
     $("sendPostBtn").addEventListener("click", async () => {
       const body = $("postInput").value.trim();
@@ -472,6 +654,17 @@ export function renderDashboardHtml(): string {
     const es = new EventSource("/v1/events/stream");
     es.addEventListener("snapshot", () => { $("sseDot").style.background = "var(--green)"; refresh(); });
     es.addEventListener("ledger", () => refresh());
+    es.addEventListener("turn_stream", (event) => {
+      try {
+        const chunk = JSON.parse(event.data);
+        if (chunk && chunk.swarmId === selectedSwarmId) {
+          ingestStreamEvent(chunk);
+          renderLiveStreams();
+        }
+      } catch {
+        // ignore malformed stream frame
+      }
+    });
     es.onerror = () => { $("sseDot").style.background = "var(--red)"; };
     refresh();
   </script>

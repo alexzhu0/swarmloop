@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import { wrapCommandWithSandbox } from "../../workspace/sandbox.ts";
 import {
   buildTurnEnv,
   classifyDriverError,
   killProcessGroup,
+  resolveTurnSandboxConfig,
   type AgentAdapter,
   type AgentTurnInput,
   type AgentTurnOutput,
@@ -30,7 +32,21 @@ export const acpAdapter: AgentAdapter = {
     }
 
     const [program, ...args] = cmd;
-    const child = spawn(program, args, {
+    let launchProgram = program;
+    let launchArgs = args;
+    try {
+      const wrapped = wrapCommandWithSandbox(program, args, resolveTurnSandboxConfig(input));
+      launchProgram = wrapped.program;
+      launchArgs = wrapped.args;
+    } catch (err) {
+      return {
+        text: "",
+        error: err instanceof Error ? err.message : String(err),
+        errorKind: "fatal_crash",
+      };
+    }
+
+    const child = spawn(launchProgram, launchArgs, {
       cwd: input.cwd,
       env: buildTurnEnv(input),
       shell: false,
@@ -122,6 +138,10 @@ export const acpAdapter: AgentAdapter = {
     child.stderr.on("data", (c: Buffer) => {
       stderrChunks.push(c);
       resetInactivity();
+      const text = c.toString("utf8");
+      if (text) {
+        input.onStream?.({ kind: "stderr", text });
+      }
     });
 
     const sendRequest = (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -174,10 +194,52 @@ export const acpAdapter: AgentAdapter = {
           }
         } else if (msg.method === "session/update" && msg.params) {
           const update = msg.params.update as
-            | { sessionUpdate?: string; content?: { type?: string; text?: string } }
+            | {
+                sessionUpdate?: string;
+                title?: string;
+                status?: string;
+                kind?: string;
+                content?: { type?: string; text?: string };
+                entries?: Array<{ content?: string; status?: string }>;
+              }
             | undefined;
           if (update?.sessionUpdate === "agent_message_chunk" && update.content?.text) {
             chunks.push(update.content.text);
+            input.onStream?.({
+              kind: "delta",
+              phase: "agent_message_chunk",
+              text: update.content.text,
+            });
+          } else if (update?.sessionUpdate === "agent_thought_chunk" && update.content?.text) {
+            input.onStream?.({
+              kind: "step",
+              phase: "agent_thought_chunk",
+              text: update.content.text,
+            });
+          } else if (
+            update?.sessionUpdate === "tool_call" ||
+            update?.sessionUpdate === "tool_call_update"
+          ) {
+            const label = [update.title, update.kind, update.status].filter(Boolean).join(" · ") || update.sessionUpdate;
+            input.onStream?.({
+              kind: "tool",
+              phase: update.sessionUpdate,
+              text: label,
+            });
+          } else if (update?.sessionUpdate === "plan") {
+            const planText = Array.isArray(update.entries)
+              ? update.entries
+                  .map((e) => `${e.status ? `[${e.status}] ` : ""}${e.content ?? ""}`.trim())
+                  .filter(Boolean)
+                  .join("; ")
+              : "plan updated";
+            if (planText) {
+              input.onStream?.({
+                kind: "step",
+                phase: "plan",
+                text: planText,
+              });
+            }
           }
         }
       }

@@ -14,10 +14,12 @@ import {
   writeTurnContextFile,
 } from "../protocol/receipt.ts";
 import { getWorkspaceGitSummary } from "../workspace/git-worktree.ts";
+import type { SandboxMode } from "../workspace/sandbox.ts";
 import type { ProfileRegistry } from "../adapters/agents/registry.ts";
 import { classifyDriverError } from "../adapters/agents/types.ts";
 import type { ChannelNotifier } from "../adapters/channels/desktop.ts";
 import { evaluateTurnStopHooks, isDoneClaimText } from "./stop-hooks.ts";
+import { TurnStreamPublisher } from "./stream-publisher.ts";
 
 export interface SupervisorOptions {
   store: EventSourcedStore;
@@ -33,6 +35,7 @@ export interface SupervisorOptions {
   turnLeaseMs?: number;
   heartbeatIntervalMs?: number;
   enableStopHooks?: boolean;
+  sandboxMode?: SandboxMode;
   channels?: ChannelNotifier[];
   onLog?: (msg: string) => void;
 }
@@ -51,6 +54,7 @@ export class SwarmSupervisor {
   private readonly turnLeaseMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly enableStopHooks: boolean;
+  private readonly sandboxMode: SandboxMode;
   private readonly channels: ChannelNotifier[];
   private readonly onLog: (msg: string) => void;
 
@@ -79,6 +83,7 @@ export class SwarmSupervisor {
     this.turnLeaseMs = options.turnLeaseMs ?? 60_000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
     this.enableStopHooks = options.enableStopHooks ?? true;
+    this.sandboxMode = options.sandboxMode ?? "auto";
     this.channels = options.channels ?? [];
     this.onLog = options.onLog ?? (() => {});
 
@@ -550,6 +555,18 @@ export class SwarmSupervisor {
       heartbeatTimer.unref?.();
     }
 
+    const turnClient = new SwarmHttpClient({ apiUrl: this.apiUrl, token: turnToken });
+    const streamPublisher = new TurnStreamPublisher({
+      client: turnClient,
+      jobId: turn.turnId,
+      workerId: "supervisor",
+      onError: (err) => {
+        this.onLog(
+          `turn ${turn.turnId} stream error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      },
+    });
+
     try {
       const { profile, adapter } = this.registry.resolve(member.profile);
       const unreadPosts = swarmBefore.board.filter(
@@ -597,6 +614,10 @@ export class SwarmSupervisor {
         role: member.role,
         profile,
         cwd: member.workspacePath,
+        rootWorkspace: swarmBefore.rootWorkspace,
+        workspaceMode: member.workspaceMode,
+        branchName: member.branchName,
+        sandboxMode: this.sandboxMode,
         stateDir: this.store.stateDir,
         prompt,
         contextFile,
@@ -606,12 +627,15 @@ export class SwarmSupervisor {
         sessionRef: member.sessionRef,
         sessionRotationCount: member.sessionRotationCount,
         forkSessionRef,
+        onStream: (chunk) => streamPublisher.push(chunk),
         signal,
       });
 
       if (!this.started || signal.aborted) {
         return;
       }
+
+      await streamPublisher.flush();
 
       if (output.error) {
         const classified =
@@ -632,7 +656,7 @@ export class SwarmSupervisor {
       }
 
       const parsed = parseTurnReceipt(output.text ?? "");
-      const client = new SwarmHttpClient({ apiUrl: this.apiUrl, token: turnToken });
+      const client = turnClient;
       let receiptPostedOrAsked = false;
 
       if (parsed.hasReceipt && parsed.receipt) {
@@ -813,6 +837,7 @@ export class SwarmSupervisor {
         retryAfterMs: classified.retryAfterMs,
       });
     } finally {
+      streamPublisher.stop();
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = undefined;
