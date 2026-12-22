@@ -173,6 +173,18 @@ export function assertAllInvariants(
       }
     }
 
+    // 4b. Open agent_ask card consistency: killed/waiting/stopped members must never hold an open agent_ask card
+    for (const card of Object.values(swarm.cards)) {
+      if (card.status === "open" && card.kind === "agent_ask") {
+        const owner = swarm.members[card.memberName];
+        assert.ok(owner, `[${stepLabel}] Open agent_ask card ${card.cardId} references unknown member ${card.memberName}`);
+        assert.ok(
+          owner.state === "working" || owner.state === "blocked_on_human",
+          `[${stepLabel}] Open agent_ask card ${card.cardId} belongs to member ${owner.name} in invalid state '${owner.state}'`,
+        );
+      }
+    }
+
     // 5. No Lost Wakeups invariant (exact biconditional with listReadyMembers)
     const ready = listReadyMembers(swarm, nowMs);
     const readySet = new Set(ready);

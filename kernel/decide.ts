@@ -23,7 +23,7 @@ import {
   normalizeChannelName,
   resolveMentions,
 } from "./mentions.ts";
-import { getMemberUnreadPosts, listReadyMembers } from "./query.ts";
+import { getMemberUnreadPosts, hasTurnAuthoredBoardAction, listReadyMembers } from "./query.ts";
 
 function nextId(seed: string, suffix: string, index: number): string {
   return `${seed}-${suffix}-${index}`;
@@ -383,6 +383,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           if (
             command.actor === "human" ||
             command.actor === "coordinator" ||
+            command.actor === "kernel" ||
             member.parentName === command.actor
           ) {
             targets.push(member);
@@ -994,13 +995,18 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       if (!turn || turn.status !== "claimed") {
         return [];
       }
+      const hasOpenAgentAskCard = Object.values(swarm.cards).some(
+        (c) => c.status === "open" && c.kind === "agent_ask" && c.memberName === command.memberName,
+      );
+      const requestedReset = command.resetState ?? "waiting";
+      const resetState = hasOpenAgentAskCard ? "blocked_on_human" : requestedReset;
       return [
         make("TurnFailed", {
           turnId: command.turnId,
           memberName: command.memberName,
           error: command.error,
           errorKind: command.errorKind,
-          resetState: command.resetState ?? "waiting",
+          resetState,
           rewindCursor: command.rewindCursor,
           limitedUntilMs: command.limitedUntilMs,
         }),
@@ -1059,14 +1065,18 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
 
       const events: LedgerEvent[] = [];
       for (const turn of expiredTurns) {
+        const hasOpenAgentAskCard = Object.values(swarm.cards).some(
+          (c) => c.status === "open" && c.kind === "agent_ask" && c.memberName === turn.memberName,
+        );
+        const alreadyAuthored = hasTurnAuthoredBoardAction(swarm, turn.turnId);
         events.push(
           make("TurnFailed", {
             turnId: turn.turnId,
             memberName: turn.memberName,
             error: "lease_expired",
             errorKind: "timeout",
-            resetState: "waiting",
-            rewindCursor: true,
+            resetState: hasOpenAgentAskCard ? "blocked_on_human" : "waiting",
+            rewindCursor: !alreadyAuthored,
           }),
         );
       }

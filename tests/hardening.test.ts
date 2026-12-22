@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { acpAdapter } from "../adapters/agents/acp.ts";
 import { ProfileRegistry } from "../adapters/agents/registry.ts";
 import { registerScriptHandler } from "../adapters/agents/script.ts";
 import {
@@ -16,7 +17,13 @@ import { EventSourcedStore } from "../kernel/store.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
 import { findOwnershipViolations, matchFileGlob } from "../worker/stop-hooks.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
-import { provisionWorkspace, teardownWorkspace, WorkspaceError } from "../workspace/git-worktree.ts";
+import {
+  getWorkspaceChangedFiles,
+  provisionWorkspace,
+  teardownWorkspace,
+  teardownWorkspaceAsync,
+  WorkspaceError,
+} from "../workspace/git-worktree.ts";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -800,6 +807,528 @@ describe("P0/P1 Production Hardening", () => {
     } finally {
       await server.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("handles multiline Retry-After, nested brace globs, untracked nested owned dirs, and git mv ownership bypasses", () => {
+    // 1. Multiline Retry-After must not read the first letter of the next line ('M' of Message) as minutes
+    assert.equal(parseRetryAfterMs("Retry-After: 15\nMessage: too many requests"), 15_000);
+    assert.equal(parseRetryAfterMs("Retry-After: 30 more seconds"), 30_000);
+
+    // 2. Nested brace globs and duplicate slashes
+    assert.equal(matchFileGlob("src/b/c.ts", "src/{a,b/{c,d}}.ts"), true);
+    assert.equal(matchFileGlob("src/b/d.ts", "src/{a,b/{c,d}}.ts"), true);
+    assert.equal(matchFileGlob("src/b/e.ts", "src/{a,b/{c,d}}.ts"), false);
+    assert.equal(matchFileGlob("src//api/ok.ts", "src/api/**"), true);
+
+    // 3. Untracked nested owned file must not false-positive as "src/", and git mv must catch deleted unowned source
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-gitfiles-");
+    try {
+      const ws = provisionWorkspace({
+        stateDir,
+        rootWorkspace: repoDir,
+        swarmId: "swm-gf",
+        memberName: "coder",
+        mode: "share",
+      });
+
+      fs.mkdirSync(path.join(ws.workspacePath, "src", "api"), { recursive: true });
+      fs.writeFileSync(path.join(ws.workspacePath, "src", "api", "ok.ts"), "export const ok = 1;\n", "utf8");
+      const chUntracked = getWorkspaceChangedFiles({
+        rootWorkspace: repoDir,
+        workspacePath: ws.workspacePath,
+        branchName: ws.branchName,
+        mode: "share",
+      });
+      assert.deepEqual(chUntracked.dirtyFiles, ["src/api/ok.ts"]);
+      assert.deepEqual(findOwnershipViolations(chUntracked.allChangedFiles, ["src/api/**"]), []);
+
+      // Attempt to bypass owns:["src/api/**"] via `git mv shared.ts src/api/stolen.ts` (both staged and committed)
+      fs.rmSync(path.join(ws.workspacePath, "src", "api", "ok.ts"));
+      git(ws.workspacePath, ["mv", "shared.ts", "src/api/stolen.ts"]);
+      const chStagedMove = getWorkspaceChangedFiles({
+        rootWorkspace: repoDir,
+        workspacePath: ws.workspacePath,
+        branchName: ws.branchName,
+        mode: "share",
+      });
+      assert.deepEqual(findOwnershipViolations(chStagedMove.allChangedFiles, ["src/api/**"]), ["shared.ts"]);
+
+      git(ws.workspacePath, ["commit", "-m", "move shared.ts into owned dir"]);
+      const chCommittedMove = getWorkspaceChangedFiles({
+        rootWorkspace: repoDir,
+        workspacePath: ws.workspacePath,
+        branchName: ws.branchName,
+        mode: "share",
+      });
+      assert.deepEqual(findOwnershipViolations(chCommittedMove.allChangedFiles, ["src/api/**"]), ["shared.ts"]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Stop-Hooks at HTTP boundaries (mid-turn complete & /v1/jobs/:id/complete), requires job auth, and protects existing worktrees on duplicate add", async () => {
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-http-hooks-");
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "swm-hh",
+        title: "HTTP Stop-Hooks & Auth",
+        goal: "Verify HTTP boundary enforcement",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "script",
+      });
+
+      // Claim coordinator turn without workerId -> anonymous heartbeat/complete must be rejected
+      const coordClaim = await client.claimJob({ swarmId: "swm-hh", memberName: "coordinator" });
+      assert.ok(coordClaim.job);
+      await assert.rejects(
+        () => client.heartbeatJob(coordClaim.job!.jobId, { leaseMs: 2_000 }),
+        (err: Error & { code?: string }) => err.code === "FORBIDDEN_ACTION",
+      );
+
+      const coordClient = new SwarmHttpClient({ apiUrl: server.url, token: coordClaim.job.turnToken });
+      await coordClient.action("swm-hh", {
+        action: "add",
+        name: "coder",
+        profile: "script",
+        workspace: "share",
+        owns: ["src/api/**"],
+        brief: "Work on api",
+      });
+
+      const coderWs = store.getState().swarms["swm-hh"].members.coder.workspacePath;
+      fs.writeFileSync(path.join(coderWs, "wip.ts"), "export const wip = true;\n", "utf8");
+
+      // Duplicate add of existing 'coder' MUST reject AND must NOT destroy coder's existing worktree!
+      await assert.rejects(
+        () =>
+          coordClient.action("swm-hh", {
+            action: "add",
+            name: "coder",
+            profile: "script",
+            workspace: "share",
+            brief: "Duplicate coder",
+          }),
+        (err: Error & { code?: string }) => err.code === "MEMBER_ALREADY_EXISTS",
+      );
+      assert.equal(fs.existsSync(path.join(coderWs, "wip.ts")), true);
+
+      // Mid-turn HTTP action:"complete" from coordinator MUST be rejected with STOP_HOOK_REJECTED (DIRTY_WORKER_WORKTREE)
+      await assert.rejects(
+        () => coordClient.action("swm-hh", { action: "complete", summary: "Premature complete" }),
+        (err: Error & { code?: string }) =>
+          err.code === "STOP_HOOK_REJECTED" && err.message.includes("DIRTY_WORKER_WORKTREE"),
+      );
+      assert.equal(store.getState().swarms["swm-hh"].status, "active");
+
+      // External pull worker /v1/jobs/:id/complete MUST reject dirty/unowned worktree
+      const coderClaim = await client.claimJob({
+        workerId: "pull-1",
+        swarmId: "swm-hh",
+        memberName: "coder",
+      });
+      assert.ok(coderClaim.job);
+      const coderClient = new SwarmHttpClient({ apiUrl: server.url, token: coderClaim.job.turnToken });
+      await assert.rejects(
+        () => coderClient.completeJob(coderClaim.job!.jobId, { summary: "Done" }),
+        (err: Error & { code?: string }) =>
+          err.code === "STOP_HOOK_REJECTED" &&
+          err.message.includes("DIRTY_WORKTREE") &&
+          err.message.includes("OWNERSHIP_VIOLATION"),
+      );
+
+      // Clean up coder's worktree -> coder /complete now succeeds
+      fs.rmSync(path.join(coderWs, "wip.ts"));
+      const coderDone = await coderClient.completeJob(coderClaim.job.jobId, { summary: "Clean" });
+      assert.equal(coderDone.ok, true);
+
+      // New @coordinator post arrives mid-turn -> mid-turn HTTP action:"complete" rejected by NEW_MENTIONS_ARRIVED
+      await client.action("swm-hh", {
+        action: "post",
+        actor: "human",
+        body: "@coordinator hold on, check one more thing",
+      });
+      await assert.rejects(
+        () => coordClient.action("swm-hh", { action: "complete", summary: "Ignoring human" }),
+        (err: Error & { code?: string }) =>
+          err.code === "STOP_HOOK_REJECTED" && err.message.includes("NEW_MENTIONS_ARRIVED"),
+      );
+      assert.equal(store.getState().swarms["swm-hh"].status, "active");
+
+      // Explicit human override complete remains unrestricted
+      await client.action("swm-hh", {
+        action: "complete",
+        actor: "human",
+        summary: "Human force complete",
+      });
+      assert.equal(store.getState().swarms["swm-hh"].status, "completed");
+    } finally {
+      await server.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans untracked verifyCommand artifacts, kills verifyCommand grandchildren on timeout, and handles partial group kill conflicts", async () => {
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-verify-group-");
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "swm-vg",
+        title: "Verify & Group Kill",
+        goal: "Test async verify cleanup and partial group merge conflict",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "script",
+      });
+
+      await client.action("swm-vg", {
+        action: "add",
+        actor: "coordinator",
+        name: "coder",
+        profile: "script",
+        workspace: "share",
+        brief: "Parallel edits",
+        n: 2,
+      });
+
+      const swarm = store.getState().swarms["swm-vg"];
+      const ws1 = swarm.members["coder-1"].workspacePath;
+      const ws2 = swarm.members["coder-2"].workspacePath;
+
+      fs.writeFileSync(path.join(ws1, "shared.ts"), "export const value = 'coder-1';\n", "utf8");
+      git(ws1, ["add", "shared.ts"]);
+      git(ws1, ["commit", "-m", "coder-1 update"]);
+
+      fs.writeFileSync(path.join(ws2, "shared.ts"), "export const value = 'coder-2';\n", "utf8");
+      git(ws2, ["add", "shared.ts"]);
+      git(ws2, ["commit", "-m", "coder-2 conflicting update"]);
+
+      // 1. Failing verifyCommand that leaves an untracked file AND spawns a grandchild that times out
+      const pidFile = path.join(tmpRoot, "verify-grandchild.pid");
+      const hangScript = [
+        `const fs = require('fs');`,
+        `const { spawn } = require('child_process');`,
+        `fs.writeFileSync('dirty-verify-artifact.log', 'temp');`,
+        `const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));`,
+        `setInterval(() => {}, 1000);`,
+      ].join(" ");
+
+      const headBefore = git(repoDir, ["rev-parse", "HEAD"]);
+      await assert.rejects(
+        () =>
+          teardownWorkspaceAsync({
+            rootWorkspace: repoDir,
+            workspacePath: ws1,
+            branchName: swarm.members["coder-1"].branchName,
+            mode: "share",
+            merge: true,
+            memberName: "coder-1",
+            verifyCommand: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(hangScript)}`,
+            verifyTimeoutMs: 250,
+            verifyKillGraceMs: 150,
+          }),
+        (err: unknown) => err instanceof WorkspaceError && err.code === "MERGE_VERIFY_FAILED",
+      );
+
+      assert.equal(git(repoDir, ["rev-parse", "HEAD"]), headBefore);
+      assert.equal(git(repoDir, ["status", "--porcelain"]), "", "untracked verify artifact must be cleaned up");
+      const gcPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      assert.ok(Number.isInteger(gcPid) && gcPid > 0);
+      await waitUntil(() => !isProcessAlive(gcPid), 3_000);
+
+      // 2. Group kill --merge: coder-1 lands cleanly and is marked killed, coder-2 conflicts and remains alive with handoff
+      await assert.rejects(
+        () =>
+          client.action("swm-vg", {
+            action: "kill",
+            actor: "coordinator",
+            name: "coder",
+            merge: true,
+          }),
+        (err: Error & { code?: string }) => err.code === "MERGE_CONFLICT",
+      );
+
+      const afterGroup = store.getState().swarms["swm-vg"];
+      assert.equal(afterGroup.members["coder-1"].state, "killed");
+      assert.notEqual(afterGroup.members["coder-2"].state, "killed");
+      assert.equal(git(repoDir, ["status", "--porcelain"]), "");
+      assert.equal(fs.readFileSync(path.join(repoDir, "shared.ts"), "utf8"), "export const value = 'coder-1';\n");
+      assert.ok(
+        afterGroup.board.some(
+          (p) => p.mentions.includes("coder-2") && p.body.includes("MERGE GATE REJECTED · MERGE_CONFLICT"),
+        ),
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents circular fatal_crash failover loops, enforces maxStopHookRetries escalation, and isolates #channel unread posts", async () => {
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-crashcycle-");
+    const cleanups: Array<() => void> = [];
+    let crashAHits = 0;
+    let crashBHits = 0;
+    let stubbornHits = 0;
+    let frontendSawBackendSecret = false;
+    let coordSawCrashEscalation = false;
+    let coordSawStopHookEscalation = false;
+    let coordStep = 0;
+
+    const registry = new ProfileRegistry({
+      "coord-prof": {
+        id: "coord-prof",
+        driver: "script",
+        description: "Coordinator",
+        config: { handler: "cc-coord" },
+      },
+      "crash-a": {
+        id: "crash-a",
+        driver: "script",
+        description: "Crash A",
+        fallbackProfile: "crash-b",
+        config: { handler: "cc-crash-a" },
+      },
+      "crash-b": {
+        id: "crash-b",
+        driver: "script",
+        description: "Crash B",
+        fallbackProfile: "crash-a",
+        config: { handler: "cc-crash-b" },
+      },
+      "stubborn-dirty": {
+        id: "stubborn-dirty",
+        driver: "script",
+        description: "Always leaves dirty file",
+        config: { handler: "cc-stubborn" },
+      },
+      "frontend-prof": {
+        id: "frontend-prof",
+        driver: "script",
+        description: "Frontend worker",
+        config: { handler: "cc-frontend" },
+      },
+    });
+
+    cleanups.push(
+      registerScriptHandler("cc-crash-a", async () => {
+        crashAHits += 1;
+        return { text: "", error: "Fatal crash A", errorKind: "fatal_crash" };
+      }),
+      registerScriptHandler("cc-crash-b", async () => {
+        crashBHits += 1;
+        return { text: "", error: "Fatal crash B", errorKind: "fatal_crash" };
+      }),
+      registerScriptHandler("cc-stubborn", async (input) => {
+        stubbornHits += 1;
+        fs.writeFileSync(path.join(input.cwd, "uncommitted.ts"), "export const dirty = 1;\n", "utf8");
+        return { text: "Done without committing @coordinator" };
+      }),
+      registerScriptHandler("cc-frontend", async (input) => {
+        if (input.prompt.includes("BACKEND_TOP_SECRET_42")) {
+          frontendSawBackendSecret = true;
+        }
+        return { text: "Frontend ready @coordinator" };
+      }),
+      registerScriptHandler("cc-coord", async (input) => {
+        coordStep += 1;
+        const client = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+        if (input.prompt.includes("[MEMBER FAILURE]")) {
+          coordSawCrashEscalation = true;
+        }
+        if (input.prompt.includes("[STOP-HOOK ESCALATION]")) {
+          coordSawStopHookEscalation = true;
+        }
+        if (coordStep === 1) {
+          await client.action(input.swarmId, { action: "channel", op: "create", channel: "backend" });
+          await client.action(input.swarmId, { action: "channel", op: "create", channel: "frontend" });
+          await client.action(input.swarmId, {
+            action: "post",
+            channel: "backend",
+            body: "BACKEND_TOP_SECRET_42 internal note",
+          });
+          await client.action(input.swarmId, {
+            action: "add",
+            name: "fe",
+            profile: "frontend-prof",
+            workspace: "inherit",
+            channels: ["frontend"],
+            brief: "Check visibility",
+          });
+          await client.action(input.swarmId, {
+            action: "add",
+            name: "looper",
+            profile: "crash-a",
+            workspace: "inherit",
+            brief: "Crash circularly",
+          });
+          await client.action(input.swarmId, {
+            action: "add",
+            name: "stubborn",
+            profile: "stubborn-dirty",
+            workspace: "share",
+            brief: "Never commit",
+          });
+          return { text: "Spawned workers." };
+        }
+        if (coordSawCrashEscalation && coordSawStopHookEscalation) {
+          await client.action(input.swarmId, { action: "kill", name: "stubborn", discard: true });
+          await client.action(input.swarmId, { action: "complete", summary: "All escalations handled" });
+          return { text: "Completed after escalations." };
+        }
+        return { text: "Waiting for remaining escalations." };
+      }),
+    );
+
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+    const supervisor = new SwarmSupervisor({
+      store,
+      registry,
+      apiUrl: server.url,
+      stallPollMs: 5000,
+      crashBackoffMs: 15,
+      maxCrashRetries: 1,
+      maxStopHookRetries: 1,
+    });
+
+    try {
+      supervisor.start();
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "swm-cc",
+        title: "Crash Cycle & Stop-Hook Escalation",
+        goal: "Verify bounded crash failover, Stop-Hook escalation, and channel isolation",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "coord-prof",
+      });
+
+      await waitUntil(() => store.getState().swarms["swm-cc"].status === "completed", 10_000);
+
+      assert.equal(crashAHits, 1, "crash-a should fail once and failover to crash-b (maxCrashRetries=1)");
+      assert.equal(crashBHits, 2, "crash-b should exhaust retries without bouncing back to crash-a");
+      assert.equal(stubbornHits, 2, "stubborn worker should be rejected once then escalated on attempt 2");
+      assert.equal(frontendSawBackendSecret, false, "scoped #backend post must not leak to #frontend worker");
+      assert.equal(coordSawCrashEscalation, true);
+      assert.equal(coordSawStopHookEscalation, true);
+    } finally {
+      await supervisor.stop();
+      await server.close();
+      for (const c of cleanups) c();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("handles ACP mock-server turns, pre-aborted AbortSignal without TDZ crash, and inactivity timeout with -pid cleanup", async () => {
+    const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-acp-")));
+    try {
+      const pidFile = path.join(tmpDir, "acp-grandchild.pid");
+      const mockAcpServer = path.join(tmpDir, "mock-acp.mjs");
+      fs.writeFileSync(
+        mockAcpServer,
+        `
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+
+const mode = process.argv[2] || "ok";
+if (mode === "hang") {
+  const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } }) + "\\n");
+  } else if (req.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { sessionId: "acp-sess-1" } }) + "\\n");
+  } else if (req.method === "session/prompt") {
+    if (mode === "hang") {
+      return; // stay silent to trigger inactivity timeout
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello from ACP" } } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+        "utf8",
+      );
+
+      const baseInput = {
+        swarmId: "swm-acp",
+        turnId: "t-acp",
+        memberName: "coder",
+        role: "worker" as const,
+        cwd: tmpDir,
+        stateDir: tmpDir,
+        prompt: "Say hello",
+        contextFile: path.join(tmpDir, "ctx.json"),
+        apiUrl: "http://127.0.0.1:1",
+        turnToken: "tok",
+        sessionRef: null,
+      };
+
+      // 1. Pre-aborted AbortSignal must NOT throw ReferenceError (TDZ) and must return aborted error cleanly
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const abortRes = await acpAdapter.runTurn({
+        ...baseInput,
+        profile: {
+          id: "acp-abort",
+          driver: "acp",
+          description: "ACP abort test",
+          command: [process.execPath, mockAcpServer, "ok"],
+          config: { killGraceMs: 100 },
+        },
+        signal: preAborted.signal,
+      });
+      assert.match(abortRes.error ?? "", /aborted/i);
+
+      // 2. Normal mock ACP turn succeeds and returns sessionRef
+      const okRes = await acpAdapter.runTurn({
+        ...baseInput,
+        profile: {
+          id: "acp-ok",
+          driver: "acp",
+          description: "ACP ok test",
+          command: [process.execPath, mockAcpServer, "ok"],
+        },
+      });
+      assert.equal(okRes.error, undefined);
+      assert.equal(okRes.text, "Hello from ACP");
+      assert.deepEqual(okRes.sessionRef, { profile: "acp-ok", sessionId: "acp-sess-1" });
+
+      // 3. Inactivity timeout kills ACP process group (-pid) including grandchild
+      const timeoutRes = await acpAdapter.runTurn({
+        ...baseInput,
+        profile: {
+          id: "acp-hang",
+          driver: "acp",
+          description: "ACP hang test",
+          command: [process.execPath, mockAcpServer, "hang"],
+          config: { inactivityTimeoutMs: 200, timeoutMs: 5_000, killGraceMs: 100 },
+        },
+      });
+      assert.equal(timeoutRes.errorKind, "timeout");
+      assert.match(timeoutRes.error ?? "", /inactivity timeout/i);
+      const gcPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      assert.ok(Number.isInteger(gcPid) && gcPid > 0);
+      await waitUntil(() => !isProcessAlive(gcPid), 3_000);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import { expandMemberNames, isGroupMemberMatch } from "./mentions.ts";
+import { expandMemberNames, isGroupMemberMatch, isValidMemberName } from "./mentions.ts";
 import {
   explainWhy,
   findClaimedTurnById,
@@ -34,11 +34,14 @@ import {
 } from "../protocol/schema.ts";
 import { writeUntrustedDataFile } from "../protocol/receipt.ts";
 import {
+  cleanupWorkspaceFiles,
   inspectWorkspaceLanding,
   provisionWorkspace,
-  teardownWorkspace,
+  resolveRealPath,
+  teardownWorkspaceAsync,
   WorkspaceError,
 } from "../workspace/git-worktree.ts";
+import { evaluateTurnStopHooks } from "../worker/stop-hooks.ts";
 
 export interface ProfileSummary {
   id: string;
@@ -125,12 +128,15 @@ function verifyJobAuth(
     }
     return;
   }
-  if (turn.workerId && bodyWorkerId !== turn.workerId) {
-    throw new KernelDecisionError(
-      "FORBIDDEN_ACTION",
-      `Job lease is owned by worker '${turn.workerId}'. Provide matching workerId or Bearer turn token.`,
-    );
+  if (turn.workerId && bodyWorkerId === turn.workerId) {
+    return;
   }
+  throw new KernelDecisionError(
+    "FORBIDDEN_ACTION",
+    turn.workerId
+      ? `Job lease is owned by worker '${turn.workerId}'. Provide matching workerId or Bearer turn token.`
+      : "Job endpoint requires Bearer turn token authentication.",
+  );
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -444,6 +450,35 @@ export async function startKernelHttpServer(
               ? (body.sessionRef as unknown as SessionRef)
               : undefined;
         const usage = isRecord(body.usage) ? (body.usage as unknown as TokenUsage) : undefined;
+        if (found.member.state !== "killed" && found.swarm.status === "active") {
+          const hasOpenApprovalCard = Object.values(found.swarm.cards).some(
+            (c) => c.status === "open" && c.memberName === found.member.name,
+          );
+          const authoredDonePost = found.swarm.board.some(
+            (p) => p.triggerTurnId === found.turn.turnId && /^\[done\]/i.test(p.body.trim()),
+          );
+          const claimsDone =
+            authoredDonePost || Boolean(summary && /^\[done\]/i.test(summary.trim()));
+          const hookEval = evaluateTurnStopHooks({
+            swarm: found.swarm,
+            member: found.member,
+            turn: found.turn,
+            claimsDone,
+            hasOpenApprovalCard,
+          });
+          if (!hookEval.ok) {
+            const msg = hookEval.violations.map((v) => `[${v.code}] ${v.message}`).join(" | ");
+            sendJson(res, 409, {
+              ok: false,
+              error: {
+                code: "STOP_HOOK_REJECTED",
+                message: msg,
+                details: { violations: hookEval.violations },
+              },
+            });
+            return;
+          }
+        }
         const events = store.dispatch({
           type: "CompleteTurn",
           swarmId: found.swarm.swarmId,
@@ -738,52 +773,117 @@ export async function startKernelHttpServer(
             const tasks = optionalStringArray(body, "tasks");
 
             const expanded = expandMemberNames(baseName, { n, tasks });
+
+            // Validate member-addition preconditions BEFORE touching git worktrees on disk
+            if (swarm.status !== "active") {
+              throw new KernelDecisionError(
+                "SWARM_NOT_ACTIVE",
+                `Cannot add members while swarm status is '${swarm.status}'.`,
+              );
+            }
+            if (auth.actor !== "human" && !swarm.members[auth.actor]) {
+              throw new KernelDecisionError("UNKNOWN_ACTOR", `Unknown actor '${auth.actor}'.`);
+            }
+            if (auth.actor !== "human" && swarm.members[auth.actor].state === "killed") {
+              throw new KernelDecisionError(
+                "ACTOR_KILLED",
+                `Killed member '${auth.actor}' cannot add workers.`,
+              );
+            }
+            if (forkFrom && !swarm.members[forkFrom]) {
+              throw new KernelDecisionError(
+                "UNKNOWN_FORK_SOURCE",
+                `Cannot fork from unknown member '${forkFrom}'.`,
+              );
+            }
+            const seenNewNames = new Set<string>();
+            for (const name of expanded.names) {
+              if (!isValidMemberName(name)) {
+                throw new KernelDecisionError(
+                  "INVALID_MEMBER_NAME",
+                  `Invalid member name '${name}'. Must match ^[a-z0-9][a-z0-9_-]{0,23}$ and not be reserved.`,
+                );
+              }
+              const existing = swarm.members[name];
+              if (existing) {
+                throw new KernelDecisionError(
+                  "MEMBER_ALREADY_EXISTS",
+                  existing.state === "killed"
+                    ? `Member '${name}' was previously killed in swarm '${swarm.swarmId}' and its name cannot be reused.`
+                    : `Member '${name}' already exists in swarm '${swarm.swarmId}'.`,
+                );
+              }
+              if (seenNewNames.has(name)) {
+                throw new KernelDecisionError(
+                  "INVALID_INPUT",
+                  `Duplicate member name '${name}' in add request.`,
+                );
+              }
+              seenNewNames.add(name);
+            }
+
             const parentWs =
               auth.actor === "human"
                 ? swarm.rootWorkspace
                 : (swarm.members[auth.actor]?.workspacePath ?? swarm.rootWorkspace);
 
-            const provisioned: AddMemberProvisionedSpec[] = expanded.names.map((name, idx) => {
-              const ws = provisionWorkspace({
-                stateDir: store.stateDir,
-                rootWorkspace: swarm.rootWorkspace,
-                parentWorkspace: parentWs,
-                swarmId,
-                memberName: name,
-                mode: workspaceMode,
-              });
-              return {
-                name,
-                workspaceMode: ws.workspaceMode,
-                workspacePath: ws.workspacePath,
-                branchName: ws.branchName,
-                taskSlice: expanded.slices[idx],
-                owns,
-              };
-            });
+            const provisioned: AddMemberProvisionedSpec[] = [];
+            try {
+              for (let idx = 0; idx < expanded.names.length; idx++) {
+                const name = expanded.names[idx];
+                const ws = provisionWorkspace({
+                  stateDir: store.stateDir,
+                  rootWorkspace: swarm.rootWorkspace,
+                  parentWorkspace: parentWs,
+                  swarmId,
+                  memberName: name,
+                  mode: workspaceMode,
+                });
+                provisioned.push({
+                  name,
+                  workspaceMode: ws.workspaceMode,
+                  workspacePath: ws.workspacePath,
+                  branchName: ws.branchName,
+                  taskSlice: expanded.slices[idx],
+                  owns,
+                });
+              }
 
-            const events = store.dispatch(
-              {
-                type: "AddMembers",
-                swarmId,
-                actor: auth.actor,
-                actorTurnId: auth.turnId,
-                baseName,
-                profile,
-                model,
-                brief,
-                workspaceMode,
-                forkFrom,
-                channels,
-                owns,
-                n,
-                tasks,
-                provisioned,
-              },
-              { idempotencyKey },
-            );
-            sendJson(res, 200, { ok: true, events, result: { added: expanded.names } });
-            return;
+              const events = store.dispatch(
+                {
+                  type: "AddMembers",
+                  swarmId,
+                  actor: auth.actor,
+                  actorTurnId: auth.turnId,
+                  baseName,
+                  profile,
+                  model,
+                  brief,
+                  workspaceMode,
+                  forkFrom,
+                  channels,
+                  owns,
+                  n,
+                  tasks,
+                  provisioned,
+                },
+                { idempotencyKey },
+              );
+              sendJson(res, 200, { ok: true, events, result: { added: expanded.names } });
+              return;
+            } catch (err) {
+              const rootReal = resolveRealPath(swarm.rootWorkspace);
+              for (const spec of provisioned) {
+                if (spec.workspaceMode === "share" || spec.workspaceMode === "branch") {
+                  try {
+                    cleanupWorkspaceFiles(rootReal, spec.workspacePath, spec.workspaceMode, spec.branchName);
+                  } catch {
+                    // best effort rollback
+                  }
+                }
+              }
+              throw err;
+            }
           }
 
           case "post": {
@@ -857,9 +957,9 @@ export async function startKernelHttpServer(
                 return;
               }
 
-              let teardown: ReturnType<typeof teardownWorkspace>;
+              let teardown: Awaited<ReturnType<typeof teardownWorkspaceAsync>>;
               try {
-                teardown = teardownWorkspace({
+                teardown = await teardownWorkspaceAsync({
                   rootWorkspace: swarm.rootWorkspace,
                   workspacePath: exact.workspacePath,
                   branchName: exact.branchName,
@@ -927,12 +1027,12 @@ export async function startKernelHttpServer(
               return;
             }
 
-            const teardowns: Record<string, ReturnType<typeof teardownWorkspace>> = {};
+            const teardowns: Record<string, Awaited<ReturnType<typeof teardownWorkspaceAsync>>> = {};
             const killedNames: string[] = [];
             const allEvents: LedgerEvent[] = [];
             for (const target of permitted) {
               try {
-                teardowns[target.name] = teardownWorkspace({
+                teardowns[target.name] = await teardownWorkspaceAsync({
                   rootWorkspace: swarm.rootWorkspace,
                   workspacePath: target.workspacePath,
                   branchName: target.branchName,
@@ -1100,6 +1200,34 @@ export async function startKernelHttpServer(
 
           case "complete": {
             const summary = requireString(body, "summary");
+            if (auth.isTurnAuthenticated && auth.turnId) {
+              const turn = swarm.turns[auth.turnId];
+              const member = swarm.members[auth.actor];
+              if (turn && member && member.state !== "killed") {
+                const hasOpenApprovalCard = Object.values(swarm.cards).some(
+                  (c) => c.status === "open" && c.memberName === member.name,
+                );
+                const hookEval = evaluateTurnStopHooks({
+                  swarm,
+                  member,
+                  turn,
+                  claimsDone: true,
+                  hasOpenApprovalCard,
+                });
+                if (!hookEval.ok) {
+                  const msg = hookEval.violations.map((v) => `[${v.code}] ${v.message}`).join(" | ");
+                  sendJson(res, 409, {
+                    ok: false,
+                    error: {
+                      code: "STOP_HOOK_REJECTED",
+                      message: msg,
+                      details: { violations: hookEval.violations },
+                    },
+                  });
+                  return;
+                }
+              }
+            }
             const events = store.dispatch(
               {
                 type: "CompleteSwarm",

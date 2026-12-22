@@ -303,7 +303,14 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         answeredAtMs: event.timestampMs,
       };
       const member = swarm.members[card.memberName];
-      if (member && member.state === "blocked_on_human") {
+      const hasOtherOpenAgentCard = Object.values(swarm.cards).some(
+        (c) =>
+          c.cardId !== card.cardId &&
+          c.status === "open" &&
+          c.kind === "agent_ask" &&
+          c.memberName === card.memberName,
+      );
+      if (member && member.state === "blocked_on_human" && !hasOtherOpenAgentCard) {
         swarm.members[member.name] = { ...member, state: "waiting" };
       }
       if (p.resumeSwarm && swarm.status === "paused_circuit_breaker") {

@@ -277,7 +277,7 @@ export const dshAdapter: AgentAdapter = {
       signal: input.signal,
     });
 
-    if (res.timedOut) {
+    if (res.timedOut || res.aborted) {
       const failure = formatSpawnFailure("dsh", res);
       return {
         text: res.stdout,

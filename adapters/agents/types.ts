@@ -236,6 +236,10 @@ export function spawnProcess(params: {
       });
     });
 
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if child exits before stdin finishes writing
+    });
+
     if (params.stdinText !== undefined) {
       child.stdin.write(params.stdinText, "utf8");
     }
@@ -253,7 +257,7 @@ const TIMEOUT_RE =
   /\b(timed out|inactivity timeout|wall-clock timeout|etimedout|lease_expired)\b/i;
 
 const RETRY_AFTER_RE =
-  /(?:retry[- ]after[:=\s]+|try again in\s+)(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)?/i;
+  /(?:retry[- ]after[:=\s]+|try again in[ \t]+)(\d+(?:\.\d+)?)(?:[ \t]*(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)\b)?/i;
 
 export function parseRetryAfterMs(text: string): number | undefined {
   const match = RETRY_AFTER_RE.exec(text);

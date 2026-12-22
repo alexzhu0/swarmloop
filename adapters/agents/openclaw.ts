@@ -142,7 +142,7 @@ export const openClawAdapter: AgentAdapter = {
       signal: input.signal,
     });
 
-    if (res.code !== 0 || res.timedOut) {
+    if (res.code !== 0 || res.timedOut || res.aborted) {
       const failure = formatSpawnFailure("openclaw", res);
       return {
         text: res.stdout,

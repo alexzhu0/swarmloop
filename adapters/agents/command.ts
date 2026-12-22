@@ -63,7 +63,7 @@ export const commandAdapter: AgentAdapter = {
       signal: input.signal,
     });
 
-    if (res.code !== 0 || res.timedOut) {
+    if (res.code !== 0 || res.timedOut || res.aborted) {
       const failure = formatSpawnFailure(`command '${invocation.program}'`, res);
       return {
         text: res.stdout,

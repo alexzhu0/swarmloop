@@ -116,7 +116,7 @@ export const piAdapter: AgentAdapter = {
       signal: input.signal,
     });
 
-    if (res.code !== 0 || res.timedOut) {
+    if (res.code !== 0 || res.timedOut || res.aborted) {
       const failure = formatSpawnFailure("pi", res);
       return {
         text: res.stdout,

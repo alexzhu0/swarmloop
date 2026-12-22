@@ -80,7 +80,7 @@ export const claudeAdapter: AgentAdapter = {
       signal: input.signal,
     });
 
-    if (res.code !== 0 || res.timedOut) {
+    if (res.code !== 0 || res.timedOut || res.aborted) {
       const failure = formatSpawnFailure("claude", res);
       return {
         text: res.stdout,

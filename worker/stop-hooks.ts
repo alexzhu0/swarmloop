@@ -31,9 +31,12 @@ export type ChangedFilesInspector = (params: {
 function normalizeRelPath(input: string): string {
   return input
     .replace(/\\/g, "/")
+    .replace(/\/+/g, "/")
     .replace(/^(?:\.\/)+/, "")
     .replace(/^\/+/, "");
 }
+
+const MAX_BRACE_EXPANSIONS = 256;
 
 function expandBraces(pattern: string): string[] {
   const openIdx = pattern.indexOf("{");
@@ -73,10 +76,17 @@ function expandBraces(pattern: string): string[] {
   }
   options.push(part);
 
+  const tails = expandBraces(suffix);
   const expanded: string[] = [];
   for (const opt of options) {
-    for (const tail of expandBraces(suffix)) {
-      expanded.push(`${prefix}${opt}${tail}`);
+    const innerExpanded = expandBraces(opt);
+    for (const inner of innerExpanded) {
+      for (const tail of tails) {
+        expanded.push(`${prefix}${inner}${tail}`);
+        if (expanded.length >= MAX_BRACE_EXPANSIONS) {
+          return expanded;
+        }
+      }
     }
   }
   return expanded;

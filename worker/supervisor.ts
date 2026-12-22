@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   getNextCooldownExpiryMs,
   hasTurnAuthoredBoardAction,
+  isPostVisibleToMember,
   listReadyMembers,
 } from "../kernel/query.ts";
 import { EventSourcedStore, hashTurnToken } from "../kernel/store.ts";
@@ -57,6 +58,7 @@ export class SwarmSupervisor {
   private profileCooldowns: Map<string, number>;
   private cooldownTimers: Map<string, ReturnType<typeof setTimeout>>;
   private stopHookRejections: Map<string, number>;
+  private crashFailoverVisited: Map<string, Set<string>>;
   private unsubscribe?: () => void;
   private stallTimer?: ReturnType<typeof setInterval>;
   private started: boolean;
@@ -84,6 +86,7 @@ export class SwarmSupervisor {
     this.profileCooldowns = new Map();
     this.cooldownTimers = new Map();
     this.stopHookRejections = new Map();
+    this.crashFailoverVisited = new Map();
     this.started = false;
     this.pumping = false;
     this.pumpQueued = false;
@@ -141,6 +144,7 @@ export class SwarmSupervisor {
       active.controller.abort();
     }
     this.activeTurns.clear();
+    this.crashFailoverVisited.clear();
   }
 
   getActiveTurnCount(): number {
@@ -170,8 +174,15 @@ export class SwarmSupervisor {
     this.cooldownTimers.set(key, timer);
   }
 
-  private resolveAvailableFallback(profileId: string, nowMs: number): string | null {
+  private resolveAvailableFallback(
+    profileId: string,
+    nowMs: number,
+    excludeProfiles?: ReadonlySet<string>,
+  ): string | null {
     const visited = new Set<string>([profileId]);
+    if (excludeProfiles) {
+      for (const p of excludeProfiles) visited.add(p);
+    }
     let cursor = this.registry.getProfile(profileId)?.fallbackProfile;
     while (cursor) {
       if (visited.has(cursor)) return null;
@@ -366,7 +377,7 @@ export class SwarmSupervisor {
             error,
             errorKind,
             resetState: "waiting",
-            rewindCursor: true,
+            rewindCursor: !alreadyAuthored,
           },
           { nowMs },
         );
@@ -393,7 +404,7 @@ export class SwarmSupervisor {
           error,
           errorKind,
           resetState: "waiting",
-          rewindCursor: true,
+          rewindCursor: !alreadyAuthored,
           limitedUntilMs,
         },
         { nowMs },
@@ -414,9 +425,13 @@ export class SwarmSupervisor {
 
     // timeout or fatal_crash
     const nextFailures = params.consecutiveFailures + 1;
-    const fallbackId = this.resolveAvailableFallback(profileId, nowMs);
+    const memberKey = `${swarmId}:${memberName}`;
+    const visitedCrashProfiles = this.crashFailoverVisited.get(memberKey) ?? new Set<string>();
+    const fallbackId = this.resolveAvailableFallback(profileId, nowMs, visitedCrashProfiles);
 
     if (fallbackId && nextFailures >= this.maxCrashRetries) {
+      visitedCrashProfiles.add(profileId);
+      this.crashFailoverVisited.set(memberKey, visitedCrashProfiles);
       this.store.dispatch(
         {
           type: "FailTurn",
@@ -476,6 +491,7 @@ export class SwarmSupervisor {
     }
 
     // Retries exhausted and no fallback available: stop retrying automatically and notify coordinator
+    this.crashFailoverVisited.delete(memberKey);
     this.store.dispatch(
       {
         type: "FailTurn",
@@ -537,7 +553,10 @@ export class SwarmSupervisor {
     try {
       const { profile, adapter } = this.registry.resolve(member.profile);
       const unreadPosts = swarmBefore.board.filter(
-        (p) => p.seq > turn.boardCursorStart && p.seq <= turn.boardCursorEnd,
+        (p) =>
+          p.seq > turn.boardCursorStart &&
+          p.seq <= turn.boardCursorEnd &&
+          isPostVisibleToMember(p, member),
       );
       const workspaceSummary = getWorkspaceGitSummary(member.workspacePath);
       const contextFile = writeTurnContextFile({
@@ -585,7 +604,7 @@ export class SwarmSupervisor {
         signal,
       });
 
-      if (!this.started) {
+      if (!this.started || signal.aborted) {
         return;
       }
 
@@ -763,6 +782,7 @@ export class SwarmSupervisor {
         });
       }
 
+      this.crashFailoverVisited.delete(`${swarmId}:${member.name}`);
       this.store.dispatch({
         type: "CompleteTurn",
         swarmId,

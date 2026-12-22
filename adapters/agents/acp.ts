@@ -43,6 +43,33 @@ export const acpAdapter: AgentAdapter = {
     let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelKillEscalation: (() => void) | undefined;
     let timedOut: "wall_clock" | "inactivity" | undefined;
+    let killing = false;
+    let terminationError: Error | null = null;
+    let closed = false;
+
+    let nextId = 1;
+    const pending = new Map<
+      number,
+      { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
+    >();
+    const chunks: string[] = [];
+    let buffer = "";
+
+    const triggerKill = (graceMs = 3_000) => {
+      if (killing || closed) return;
+      killing = true;
+      cancelKillEscalation = killProcessGroup(child, graceMs);
+    };
+
+    const failAll = (err: Error) => {
+      if (!terminationError) {
+        terminationError = err;
+      }
+      for (const [, p] of pending) {
+        p.reject(err);
+      }
+      pending.clear();
+    };
 
     const timeoutMs =
       typeof input.profile.config?.timeoutMs === "number" ? input.profile.config.timeoutMs : 600_000;
@@ -50,20 +77,24 @@ export const acpAdapter: AgentAdapter = {
       typeof input.profile.config?.inactivityTimeoutMs === "number"
         ? input.profile.config.inactivityTimeoutMs
         : undefined;
+    const killGraceMs =
+      typeof input.profile.config?.killGraceMs === "number"
+        ? input.profile.config.killGraceMs
+        : 3_000;
 
     const resetInactivity = () => {
       if (!inactivityTimeoutMs || inactivityTimeoutMs <= 0) return;
       if (inactivityTimer) clearTimeout(inactivityTimer);
       inactivityTimer = setTimeout(() => {
         timedOut = "inactivity";
-        cancelKillEscalation = killProcessGroup(child);
+        triggerKill(killGraceMs);
         failAll(new Error("ACP terminated due to streaming inactivity timeout"));
       }, inactivityTimeoutMs);
       inactivityTimer.unref?.();
     };
 
     const onAbort = () => {
-      cancelKillEscalation = killProcessGroup(child);
+      triggerKill(killGraceMs);
       failAll(new Error("ACP turn aborted"));
     };
 
@@ -75,29 +106,28 @@ export const acpAdapter: AgentAdapter = {
       }
     }
 
-    if (timeoutMs > 0) {
+    if (timeoutMs > 0 && !terminationError) {
       wallTimer = setTimeout(() => {
         timedOut = "wall_clock";
-        cancelKillEscalation = killProcessGroup(child);
+        triggerKill(killGraceMs);
         failAll(new Error("ACP terminated due to wall-clock timeout"));
       }, timeoutMs);
       wallTimer.unref?.();
     }
+
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if child closes before write completes
+    });
 
     child.stderr.on("data", (c: Buffer) => {
       stderrChunks.push(c);
       resetInactivity();
     });
 
-    let nextId = 1;
-    const pending = new Map<
-      number,
-      { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
-    >();
-    const chunks: string[] = [];
-    let buffer = "";
-
     const sendRequest = (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (terminationError) {
+        return Promise.reject(terminationError);
+      }
       const id = nextId++;
       const line = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
       return new Promise((resolve, reject) => {
@@ -106,15 +136,11 @@ export const acpAdapter: AgentAdapter = {
       });
     };
 
-    const failAll = (err: Error) => {
-      for (const [, p] of pending) {
-        p.reject(err);
-      }
-      pending.clear();
-    };
-
     child.on("error", (err) => failAll(err));
     child.on("close", (code) => {
+      closed = true;
+      cancelKillEscalation?.();
+      cancelKillEscalation = undefined;
       if (pending.size > 0) {
         const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
         failAll(new Error(`ACP process exited prematurely (code=${String(code)}): ${stderr}`));
@@ -214,12 +240,12 @@ export const acpAdapter: AgentAdapter = {
       } catch {
         // ignore
       }
-      if (!cancelKillEscalation) {
-        cancelKillEscalation = killProcessGroup(child, 500);
-      }
-      child.once("close", () => {
+      if (!closed && child.exitCode === null && child.signalCode === null) {
+        triggerKill(500);
+      } else {
         cancelKillEscalation?.();
-      });
+        cancelKillEscalation = undefined;
+      }
     }
   },
 };

@@ -322,6 +322,21 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
         const actor = prng.pick(working);
         const member = swarm.members[actor];
         const turnId = member.activeTurnId!;
+        if (prng.chance(0.12)) {
+          applyCommand(
+            {
+              type: "AskHumanCard",
+              swarmId,
+              actor,
+              actorTurnId: turnId,
+              key: `ask-fail-${step}`,
+              title: `Decision before fault ${step}`,
+              text: "Need human confirmation before crash",
+              options: ["Proceed", "Adjust"],
+            },
+            `${stepLabel}-ask-before-fail`,
+          );
+        }
         const errorKind: TurnErrorKind = prng.pick([
           "rate_limit",
           "quota_exhausted",
@@ -348,7 +363,8 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
           `${stepLabel}-fail`,
         );
 
-        if (doFailover) {
+        const memberAfterFail = state.swarms[swarmId]?.members[actor];
+        if (doFailover && memberAfterFail && memberAfterFail.state !== "killed" && memberAfterFail.state !== "working") {
           const altProfiles = PROFILES.filter((p) => p !== member.profile);
           applyCommand(
             {

@@ -296,7 +296,7 @@ export type LedgerEvent =
         memberName: string;
         error: string;
         errorKind?: TurnErrorKind;
-        resetState: "waiting" | "stopped";
+        resetState: "waiting" | "stopped" | "blocked_on_human";
         rewindCursor?: boolean;
         limitedUntilMs?: number;
       };
@@ -491,7 +491,7 @@ export type KernelCommand =
       memberName: string;
       error: string;
       errorKind?: TurnErrorKind;
-      resetState?: "waiting" | "stopped";
+      resetState?: "waiting" | "stopped" | "blocked_on_human";
       rewindCursor?: boolean;
       limitedUntilMs?: number;
     }
