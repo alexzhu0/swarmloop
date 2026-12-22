@@ -283,9 +283,9 @@ export function buildMacosSeatbeltProfile(config: SandboxLaunchConfig): string {
       (isStrictlyInside(stateDirReal, rootReal) || isStrictlyInside(stateDirReal, wsReal))
     ) {
       lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(stateDirReal)}"))`);
-      if (workspacesRoot) {
-        lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(workspacesRoot)}"))`);
-      }
+    }
+    if (workspacesRoot) {
+      lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(workspacesRoot)}"))`);
     }
     return lines.join("\n");
   }
@@ -347,9 +347,9 @@ export function buildLinuxBwrapArgs(
       (isStrictlyInside(stateDirReal, rootReal) || isStrictlyInside(stateDirReal, wsReal))
     ) {
       bwrapArgs.push("--bind", stateDirReal, stateDirReal);
-      if (workspacesRoot && fs.existsSync(workspacesRoot)) {
-        bwrapArgs.push("--ro-bind", workspacesRoot, workspacesRoot);
-      }
+    }
+    if (workspacesRoot && fs.existsSync(workspacesRoot)) {
+      bwrapArgs.push("--ro-bind", workspacesRoot, workspacesRoot);
     }
   } else {
     if (workspacesRoot && isStrictlyInside(wsReal, workspacesRoot) && fs.existsSync(workspacesRoot)) {
@@ -367,10 +367,51 @@ export function buildLinuxBwrapArgs(
 
     if (config.workspaceMode === "share") {
       const gitPaths = resolveGitWorktreeWritePaths(wsReal, rootReal, config.branchName);
+      const bwrapGitBinds = new Set<string>();
+      const addExistingBind = (targetPath: string | undefined) => {
+        if (targetPath && fs.existsSync(targetPath)) {
+          bwrapGitBinds.add(targetPath);
+        }
+      };
+
+      addExistingBind(gitPaths.gitDir);
       if (gitPaths.gitCommonDir) {
-        bwrapArgs.push("--bind", gitPaths.gitCommonDir, gitPaths.gitCommonDir);
-      } else if (gitPaths.gitDir) {
-        bwrapArgs.push("--bind", gitPaths.gitDir, gitPaths.gitDir);
+        addExistingBind(path.join(gitPaths.gitCommonDir, "objects"));
+        const refsHeadsDir = path.join(gitPaths.gitCommonDir, "refs", "heads");
+        const logsHeadsDir = path.join(gitPaths.gitCommonDir, "logs", "refs", "heads");
+        const normalizedBranch = config.branchName?.replace(/^refs\/heads\//, "").trim();
+
+        if (normalizedBranch) {
+          const refParent = path.dirname(path.join(refsHeadsDir, normalizedBranch));
+          if (isStrictlyInside(refParent, refsHeadsDir) && fs.existsSync(refParent)) {
+            addExistingBind(refParent);
+          } else {
+            addExistingBind(refsHeadsDir);
+          }
+          const logParent = path.dirname(path.join(logsHeadsDir, normalizedBranch));
+          if (isStrictlyInside(logParent, logsHeadsDir) && fs.existsSync(logParent)) {
+            addExistingBind(logParent);
+          } else if (fs.existsSync(logsHeadsDir)) {
+            addExistingBind(logsHeadsDir);
+          } else {
+            addExistingBind(path.join(gitPaths.gitCommonDir, "logs"));
+          }
+        } else {
+          const swarmRefsDir = path.join(refsHeadsDir, "swarm");
+          const swarmLogsDir = path.join(logsHeadsDir, "swarm");
+          addExistingBind(fs.existsSync(swarmRefsDir) ? swarmRefsDir : refsHeadsDir);
+          addExistingBind(
+            fs.existsSync(swarmLogsDir)
+              ? swarmLogsDir
+              : fs.existsSync(logsHeadsDir)
+                ? logsHeadsDir
+                : path.join(gitPaths.gitCommonDir, "logs"),
+          );
+        }
+      }
+
+      for (const bindPath of bwrapGitBinds) {
+        bwrapArgs.push("--bind", bindPath, bindPath);
       }
     }
   }

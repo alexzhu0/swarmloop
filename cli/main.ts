@@ -142,6 +142,15 @@ export async function runCli(argv: string[]): Promise<void> {
         path.join(os.homedir(), ".swarmloop");
       const profilesFile = getStr(flags, "profiles");
       const defaultCoordinator = getStr(flags, "coordinator") ?? "pi";
+      if (flags.sandbox === true) {
+        throw new Error("Missing value for --sandbox (expected off, auto, or strict).");
+      }
+      if (flags["snapshot-interval"] === true) {
+        throw new Error("Missing integer value for --snapshot-interval.");
+      }
+      if (flags["watchdog-ms"] === true) {
+        throw new Error("Missing integer value for --watchdog-ms.");
+      }
       const sandboxMode = parseSandboxMode(
         getStr(flags, "sandbox") ?? process.env.SWARMLOOP_SANDBOX_MODE,
         "auto",
@@ -216,6 +225,8 @@ export async function runCli(argv: string[]): Promise<void> {
         console.log(
           `Watchdog     : ${watchdogIntervalMs > 0 ? `enabled (${watchdogIntervalMs}ms interval)` : "disabled"}`,
         );
+      } else if (watchdogIntervalMs > 0) {
+        console.log(`Watchdog     : enabled (${watchdogIntervalMs}ms interval)`);
       }
 
       const shutdown = async () => {
@@ -264,6 +275,9 @@ export async function runCli(argv: string[]): Promise<void> {
         return n;
       };
 
+      if (flags.sandbox === true) {
+        throw new Error("Missing value for --sandbox (expected off, auto, or strict).");
+      }
       const sandboxMode = parseSandboxMode(
         getStr(flags, "sandbox") ?? process.env.SWARMLOOP_SANDBOX_MODE,
         "auto",

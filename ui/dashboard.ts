@@ -286,7 +286,8 @@ export function renderDashboardHtml(): string {
       return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
     }
 
     function highlightMentions(text) {
@@ -311,10 +312,15 @@ export function renderDashboardHtml(): string {
         list = [];
         streamsByTurn[ev.turnId] = list;
       }
-      if (list.length > 0 && list[list.length - 1].seq >= ev.seq) {
+      if (list.some((item) => item.seq === ev.seq)) {
         return;
       }
-      list.push(ev);
+      if (list.length === 0 || list[list.length - 1].seq < ev.seq) {
+        list.push(ev);
+      } else {
+        list.push(ev);
+        list.sort((a, b) => a.seq - b.seq);
+      }
       if (list.length > 60) {
         list.splice(0, list.length - 60);
       }
@@ -358,6 +364,17 @@ export function renderDashboardHtml(): string {
         .filter((m) => m.state === "working" && m.activeTurnId)
         .map((m) => ({ memberName: m.name, turnId: m.activeTurnId, profile: m.profile }));
 
+      const activeTurnIds = new Set(workingTurns.map((wt) => wt.turnId));
+      const allTurnKeys = Object.keys(streamsByTurn);
+      if (allTurnKeys.length > 24) {
+        for (const key of allTurnKeys) {
+          if (!activeTurnIds.has(key)) {
+            delete streamsByTurn[key];
+          }
+        }
+      }
+
+      const rosterBoxes = Array.from(document.querySelectorAll("[data-live-turn]"));
       const activeEntries = [];
       for (const wt of workingTurns) {
         const summary = summarizeTurnStream(wt.turnId);
@@ -367,7 +384,7 @@ export function renderDashboardHtml(): string {
           profile: wt.profile,
           summary,
         });
-        const rosterBox = document.querySelector('[data-live-turn="' + wt.turnId + '"]');
+        const rosterBox = rosterBoxes.find((el) => el.getAttribute("data-live-turn") === wt.turnId);
         if (rosterBox) {
           rosterBox.textContent = summary
             ? "[" + summary.latestPhase + "] " + (summary.tail || "streaming...")
@@ -396,13 +413,19 @@ export function renderDashboardHtml(): string {
             '<div class="live-stream-output">' + output + '</div>' +
             '</div>';
         }).join("");
+      for (const outEl of panel.querySelectorAll(".live-stream-output")) {
+        outEl.scrollTop = outEl.scrollHeight;
+      }
     }
 
-    async function loadSwarmStreams(swarmId) {
+    async function loadSwarmStreams(swarmId, resetFirst) {
       if (!swarmId) return;
+      if (resetFirst) {
+        streamsByTurn = {};
+      }
       try {
         const res = await api("GET", "/v1/swarms/" + encodeURIComponent(swarmId) + "/streams?limit=80");
-        streamsByTurn = {};
+        if (selectedSwarmId !== swarmId) return;
         for (const ev of (res.events || [])) {
           ingestStreamEvent(ev);
         }
@@ -421,7 +444,7 @@ export function renderDashboardHtml(): string {
         selectedSwarmId = ids[ids.length - 1] || null;
       }
       if (selectedSwarmId && (selectedSwarmId !== prevSwarmId || Object.keys(streamsByTurn).length === 0)) {
-        await loadSwarmStreams(selectedSwarmId);
+        await loadSwarmStreams(selectedSwarmId, selectedSwarmId !== prevSwarmId);
       }
       render();
     }
@@ -441,6 +464,7 @@ export function renderDashboardHtml(): string {
         $("postChannel").innerHTML = '<option value="main">#main</option>';
         $("boardList").innerHTML = "";
         $("cardsList").innerHTML = "";
+        renderLiveStreams();
         return;
       }
 
@@ -602,7 +626,7 @@ export function renderDashboardHtml(): string {
       selectedChannel = "all";
       streamsByTurn = {};
       if (selectedSwarmId) {
-        await loadSwarmStreams(selectedSwarmId);
+        await loadSwarmStreams(selectedSwarmId, true);
       }
       render();
     });

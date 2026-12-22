@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { wrapCommandWithSandbox } from "../../workspace/sandbox.ts";
 import {
   buildTurnEnv,
@@ -55,6 +56,8 @@ export const acpAdapter: AgentAdapter = {
     });
 
     const stderrChunks: Buffer[] = [];
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
     let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelKillEscalation: (() => void) | undefined;
@@ -138,7 +141,7 @@ export const acpAdapter: AgentAdapter = {
     child.stderr.on("data", (c: Buffer) => {
       stderrChunks.push(c);
       resetInactivity();
-      const text = c.toString("utf8");
+      const text = stderrDecoder.write(c);
       if (text) {
         input.onStream?.({ kind: "stderr", text });
       }
@@ -156,20 +159,7 @@ export const acpAdapter: AgentAdapter = {
       });
     };
 
-    child.on("error", (err) => failAll(err));
-    child.on("close", (code) => {
-      closed = true;
-      cancelKillEscalation?.();
-      cancelKillEscalation = undefined;
-      if (pending.size > 0) {
-        const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
-        failAll(new Error(`ACP process exited prematurely (code=${String(code)}): ${stderr}`));
-      }
-    });
-
-    child.stdout.on("data", (data: Buffer) => {
-      resetInactivity();
-      buffer += data.toString("utf8");
+    const processStdoutLines = () => {
       let newlineIdx = buffer.indexOf("\n");
       while (newlineIdx !== -1) {
         const rawLine = buffer.slice(0, newlineIdx).trim();
@@ -243,6 +233,32 @@ export const acpAdapter: AgentAdapter = {
           }
         }
       }
+    };
+
+    child.on("error", (err) => failAll(err));
+    child.on("close", (code) => {
+      closed = true;
+      cancelKillEscalation?.();
+      cancelKillEscalation = undefined;
+      const remOut = stdoutDecoder.end();
+      if (remOut) {
+        buffer += remOut;
+        processStdoutLines();
+      }
+      const remErr = stderrDecoder.end();
+      if (remErr) {
+        input.onStream?.({ kind: "stderr", text: remErr });
+      }
+      if (pending.size > 0) {
+        const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+        failAll(new Error(`ACP process exited prematurely (code=${String(code)}): ${stderr}`));
+      }
+    });
+
+    child.stdout.on("data", (data: Buffer) => {
+      resetInactivity();
+      buffer += stdoutDecoder.write(data);
+      processStdoutLines();
     });
 
     resetInactivity();

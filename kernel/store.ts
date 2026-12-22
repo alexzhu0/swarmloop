@@ -67,10 +67,31 @@ function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } |
   if (!isPlainObject(raw.state.swarms)) {
     return { ok: false, reason: "snapshot state.swarms is not an object" };
   }
+  const validStatuses = new Set(["active", "paused_circuit_breaker", "completed", "archived"]);
   for (const [swarmId, sw] of Object.entries(raw.state.swarms)) {
     if (
       !isPlainObject(sw) ||
       sw.swarmId !== swarmId ||
+      typeof sw.title !== "string" ||
+      typeof sw.goal !== "string" ||
+      typeof sw.rootWorkspace !== "string" ||
+      typeof sw.status !== "string" ||
+      !validStatuses.has(sw.status) ||
+      typeof sw.createdAtMs !== "number" ||
+      !Number.isFinite(sw.createdAtMs) ||
+      typeof sw.updatedAtMs !== "number" ||
+      !Number.isFinite(sw.updatedAtMs) ||
+      typeof sw.lastActivityAtMs !== "number" ||
+      !Number.isFinite(sw.lastActivityAtMs) ||
+      typeof sw.consecutiveStallNotifications !== "number" ||
+      !Number.isFinite(sw.consecutiveStallNotifications) ||
+      !isPlainObject(sw.limits) ||
+      typeof sw.limits.maxCausalHops !== "number" ||
+      typeof sw.limits.maxPairPingPong !== "number" ||
+      typeof sw.limits.maxTotalTurns !== "number" ||
+      typeof sw.limits.stallGraceMs !== "number" ||
+      typeof sw.limits.maxSessionInputTokens !== "number" ||
+      !isPlainObject(sw.channels) ||
       !isPlainObject(sw.members) ||
       !Array.isArray(sw.board) ||
       !isPlainObject(sw.cards) ||
@@ -93,7 +114,7 @@ function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } |
   };
 }
 
-const FAST_SEQ_PREFIX_RE = /^\s*\{\s*"seq"\s*:\s*(\d+)\b/;
+const FAST_SEQ_PREFIX_RE = /^\s*\{\s*"seq"\s*:\s*(\d+)(?=\s*[,}])/;
 
 export class EventSourcedStore {
   readonly stateDir: string;
@@ -383,7 +404,11 @@ export class EventSourcedStore {
       this.eventsSinceSnapshot >= this.snapshotIntervalEvents &&
       this.state.lastSeq > this.lastSnapshotSeq
     ) {
-      this.writeSnapshot();
+      try {
+        this.writeSnapshot();
+      } catch {
+        // Auto-snapshot compaction is best-effort; ledger.jsonl is already durably committed
+      }
     }
 
     for (const listener of this.listeners) {

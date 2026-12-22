@@ -12,6 +12,7 @@ import type {
 } from "../../kernel/types.ts";
 import {
   parseSandboxMode,
+  SandboxUnavailableError,
   wrapCommandWithSandbox,
   type SandboxLaunchConfig,
   type SandboxMode,
@@ -143,11 +144,19 @@ export function resolveTurnSandboxConfig(input: AgentTurnInput): SandboxLaunchCo
     input.sandboxMode ??
     parseSandboxMode(input.profile.config?.sandboxMode, "off");
   if (mode === "off") return undefined;
-  const rootWorkspace = input.rootWorkspace ?? (input.workspaceMode === "inherit" ? input.cwd : undefined);
-  if (!rootWorkspace) return undefined;
+  const workspaceMode = input.workspaceMode ?? "inherit";
+  const rootWorkspace = input.rootWorkspace ?? (workspaceMode === "inherit" ? input.cwd : undefined);
+  if (!rootWorkspace) {
+    if (mode === "strict") {
+      throw new SandboxUnavailableError(
+        `Strict OS sandbox requested for workspaceMode '${workspaceMode}' but rootWorkspace was not provided.`,
+      );
+    }
+    return undefined;
+  }
   return {
     mode,
-    workspaceMode: input.workspaceMode ?? "inherit",
+    workspaceMode,
     rootWorkspace,
     workspacePath: input.cwd,
     stateDir: input.stateDir,

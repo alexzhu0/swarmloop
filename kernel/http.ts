@@ -268,11 +268,12 @@ function parseStreamChunkItem(raw: unknown, indexLabel: string): ParsedStreamChu
   if (!isRecord(raw)) {
     throw new ValidationError(`Stream chunk ${indexLabel} must be an object.`);
   }
-  if (typeof raw.text !== "string") {
-    throw new ValidationError(`Field '${indexLabel}.text' must be a string.`);
+  if (typeof raw.text !== "string" || raw.text.length === 0) {
+    throw new ValidationError(`Field '${indexLabel}.text' must be a non-empty string.`);
   }
   const kind = parseStreamKind(raw.kind);
-  const phase = optionalString(raw, "phase");
+  const rawPhase = optionalString(raw, "phase");
+  const phase = rawPhase && rawPhase.length > 120 ? rawPhase.slice(0, 120) : rawPhase;
   const timestampMs =
     typeof raw.timestampMs === "number" && Number.isFinite(raw.timestampMs) && raw.timestampMs > 0
       ? Math.floor(raw.timestampMs)
@@ -390,7 +391,11 @@ export async function startKernelHttpServer(
   const broadcastSse = (eventName: string, data: unknown): void => {
     if (sseClients.size === 0) return;
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of sseClients) {
+    for (const client of Array.from(sseClients)) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
       try {
         client.write(payload);
       } catch {
@@ -455,18 +460,18 @@ export async function startKernelHttpServer(
       : 0;
   if (watchdogIntervalMs > 0) {
     watchdogTimer = setInterval(() => {
-      try {
-        const nowMs = Date.now();
-        const swarmIds = Object.keys(store.getState().swarms);
-        for (const swarmId of swarmIds) {
+      const nowMs = Date.now();
+      const swarmIds = Object.keys(store.getState().swarms);
+      for (const swarmId of swarmIds) {
+        try {
           store.dispatch({ type: "ExpireStaleLeases", swarmId }, { nowMs });
           const fresh = store.getState().swarms[swarmId];
           if (fresh && fresh.status === "active") {
             store.dispatch({ type: "CheckQuiescenceStall", swarmId }, { nowMs });
           }
+        } catch {
+          // Watchdog tick on one swarm must never crash the HTTP host or starve other swarms
         }
-      } catch {
-        // Watchdog tick must never crash the HTTP host
       }
     }, watchdogIntervalMs);
     watchdogTimer.unref?.();
@@ -517,11 +522,16 @@ export async function startKernelHttpServer(
           "cache-control": "no-cache",
           connection: "keep-alive",
         });
-        res.write(`event: snapshot\ndata: ${JSON.stringify(store.getState())}\n\n`);
-        sseClients.add(res);
-        req.on("close", () => {
+        const cleanupClient = () => {
           sseClients.delete(res);
-        });
+        };
+        res.on("error", cleanupClient);
+        res.on("close", cleanupClient);
+        req.on("close", cleanupClient);
+        res.write(`event: snapshot\ndata: ${JSON.stringify(store.getState())}\n\n`);
+        if (!res.writableEnded && !res.destroyed) {
+          sseClients.add(res);
+        }
         return;
       }
 
@@ -882,14 +892,25 @@ export async function startKernelHttpServer(
           return;
         }
         const sinceParam = parsedUrl.searchParams.get("since");
-        const since = sinceParam !== null ? Number.parseInt(sinceParam, 10) : 0;
-        if (!Number.isInteger(since) || since < 0) {
-          throw new ValidationError("Query parameter 'since' must be a non-negative integer.");
+        let since = 0;
+        if (sinceParam !== null) {
+          const trimmed = sinceParam.trim();
+          if (!/^\d+$/.test(trimmed)) {
+            throw new ValidationError("Query parameter 'since' must be a non-negative integer.");
+          }
+          since = Number.parseInt(trimmed, 10);
         }
         const limitParam = parsedUrl.searchParams.get("limit");
-        const limit = limitParam !== null ? Number.parseInt(limitParam, 10) : undefined;
-        if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
-          throw new ValidationError("Query parameter 'limit' must be a positive integer.");
+        let limit: number | undefined;
+        if (limitParam !== null) {
+          const trimmed = limitParam.trim();
+          if (!/^\d+$/.test(trimmed)) {
+            throw new ValidationError("Query parameter 'limit' must be a positive integer.");
+          }
+          limit = Number.parseInt(trimmed, 10);
+          if (limit < 1) {
+            throw new ValidationError("Query parameter 'limit' must be a positive integer.");
+          }
         }
         const turnIdFilter = parsedUrl.searchParams.get("turnId")?.trim() || undefined;
         const memberFilter = parsedUrl.searchParams.get("member")?.trim() || undefined;

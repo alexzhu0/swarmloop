@@ -681,6 +681,14 @@ export class SwarmPullWorker {
       const message = err instanceof Error ? err.message : String(err);
       this.onLog(`job ${job.jobId} (@${job.memberName}) error: ${message}`);
 
+      if (
+        code !== "TURN_NOT_FOUND" &&
+        code !== "INVALID_TURN_TOKEN" &&
+        code !== "FORBIDDEN_ACTION"
+      ) {
+        await streamPublisher.flush().catch(() => {});
+      }
+
       if (code === "STOP_HOOK_REJECTED") {
         this.stopHookRejectionCount += 1;
         const key = `${job.swarmId}:${job.memberName}`;

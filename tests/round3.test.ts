@@ -10,7 +10,12 @@ import { acpAdapter } from "../adapters/agents/acp.ts";
 import { codexAdapter, extractCodexStreamChunk } from "../adapters/agents/codex.ts";
 import { dshAdapter, extractDshStreamChunk } from "../adapters/agents/dsh.ts";
 import { ProfileRegistry } from "../adapters/agents/registry.ts";
-import { spawnProcess, type AgentStreamChunk } from "../adapters/agents/types.ts";
+import { registerScriptHandler } from "../adapters/agents/script.ts";
+import {
+  resolveTurnSandboxConfig,
+  spawnProcess,
+  type AgentStreamChunk,
+} from "../adapters/agents/types.ts";
 import { startKernelHttpServer } from "../kernel/http.ts";
 import { explainWhy } from "../kernel/query.ts";
 import { EventSourcedStore, SNAPSHOT_VERSION } from "../kernel/store.ts";
@@ -167,7 +172,7 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         (err: unknown) => err instanceof SandboxUnavailableError && err.code === "SANDBOX_UNAVAILABLE",
       );
 
-      // Linux bwrap args for inherit (read-only rootWorkspace, no write bind to root)
+      // Linux bwrap args for inherit (read-only rootWorkspace and stateDir/workspaces, no write bind)
       const bwrapInherit = buildLinuxBwrapArgs(
         {
           mode: "strict",
@@ -183,10 +188,11 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       assert.ok(bwrapInherit.includes("--die-with-parent"));
       assert.ok(bwrapInherit.includes("--ro-bind"));
       assert.equal(bwrapInherit.indexOf(repoDir) !== -1, true);
+      assert.ok(bwrapInherit.includes(path.join(stateDir, "workspaces")));
       assert.equal(bwrapInherit.includes("--bind"), false);
       assert.deepEqual(bwrapInherit.slice(-3), ["--", "/usr/bin/node", "app.js"]);
 
-      // Linux bwrap args for share (ro-bind root, bind worktree + git common dir)
+      // Linux bwrap args for share (ro-bind root, bind worktree + narrow git worktree metadata, NOT full root/.git)
       const bwrapShare = buildLinuxBwrapArgs(
         {
           mode: "strict",
@@ -202,7 +208,47 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       );
       assert.ok(bwrapShare.includes("--ro-bind"));
       assert.ok(bwrapShare.includes(wt.workspacePath));
-      assert.ok(bwrapShare.includes(path.join(repoDir, ".git")));
+      assert.equal(
+        bwrapShare.includes(path.join(repoDir, ".git")),
+        false,
+        "bwrap share must not bind entire root/.git read-write",
+      );
+      assert.ok(bwrapShare.includes(path.join(repoDir, ".git", "objects")));
+      assert.ok(bwrapShare.some((arg) => arg.includes(path.join(".git", "worktrees"))));
+      assert.ok(bwrapShare.includes(path.join(repoDir, ".git", "refs", "heads", "swarm", "s-sb")));
+
+      // resolveTurnSandboxConfig in strict mode must fail closed if rootWorkspace is missing for share/branch
+      assert.throws(
+        () =>
+          resolveTurnSandboxConfig({
+            swarmId: "s-sb",
+            turnId: "t-sb",
+            memberName: "coder-1",
+            role: "worker",
+            profile: { id: "cmd", driver: "command", description: "" },
+            cwd: wt.workspacePath,
+            stateDir,
+            prompt: "",
+            contextFile: "",
+            apiUrl: "http://127.0.0.1:1",
+            turnToken: "tok",
+            sessionRef: null,
+            sandboxMode: "strict",
+            workspaceMode: "share",
+          }),
+        (err: unknown) => err instanceof SandboxUnavailableError && err.code === "SANDBOX_UNAVAILABLE",
+      );
+
+      // macOS Seatbelt profile for inherit denies both rootWorkspace and stateDir/workspaces even when stateDir is outside root
+      const seatbeltInherit = buildMacosSeatbeltProfile({
+        mode: "strict",
+        workspaceMode: "inherit",
+        rootWorkspace: repoDir,
+        workspacePath: repoDir,
+        stateDir,
+        platform: "darwin",
+      });
+      assert.match(seatbeltInherit, /\(deny file-write\* \(subpath ".*workspaces"\)\)/);
 
       // macOS Seatbelt profile for share denies rootWorkspace and allows worktree + git metadata
       const seatbeltShare = buildMacosSeatbeltProfile({
@@ -276,12 +322,24 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
                 fs.writeFileSync(path.join(root, "forbidden.txt"), "pwned");
                 process.exit(3);
               } catch (err) {
-                console.log("BLOCKED:" + err.code);
+                console.log("BLOCKED_ROOT:" + err.code);
+              }
+              // Writing to another worker's worktree under stateDir/workspaces must also throw EPERM
+              try {
+                fs.writeFileSync(path.join(process.env.TEST_WT1, "tamper-by-inherit.txt"), "pwned");
+                process.exit(4);
+              } catch (err) {
+                console.log("BLOCKED_WT:" + err.code);
               }
             `,
           ],
           cwd: repoDir,
-          env: { ...process.env, TEST_ROOT: repoDir, TEST_STATE: stateDir },
+          env: {
+            ...process.env,
+            TEST_ROOT: repoDir,
+            TEST_STATE: stateDir,
+            TEST_WT1: wt1.workspacePath,
+          },
           sandbox: {
             mode: "strict",
             workspaceMode: "inherit",
@@ -291,8 +349,10 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
           },
         });
         assert.equal(inheritWriteRoot.code, 0, `stderr: ${inheritWriteRoot.stderr}`);
-        assert.match(inheritWriteRoot.stdout, /BLOCKED:EPERM/);
+        assert.match(inheritWriteRoot.stdout, /BLOCKED_ROOT:EPERM/);
+        assert.match(inheritWriteRoot.stdout, /BLOCKED_WT:EPERM/);
         assert.equal(fs.existsSync(path.join(repoDir, "forbidden.txt")), false);
+        assert.equal(fs.existsSync(path.join(wt1.workspacePath, "tamper-by-inherit.txt")), false);
         assert.equal(fs.existsSync(path.join(stateDir, "inherit-ok.txt")), true);
 
         // 2. share worker: can write & git commit inside its worktree, but CANNOT write to rootWorkspace, root .git/HEAD, sibling worktree, or sibling branch ref
@@ -346,6 +406,29 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
                   results.push("BLOCKED:" + err.code);
                 }
               }
+              // Symlink escape, unlink, and rename targeting rootWorkspace must all fail with EPERM
+              const linkPath = path.join(process.cwd(), "escape-link");
+              fs.symlinkSync(path.join(process.env.TEST_ROOT, "README.md"), linkPath);
+              try {
+                fs.writeFileSync(linkPath, "via-symlink");
+                results.push("ALLOWED:symlink");
+              } catch (err) {
+                results.push("BLOCKED:" + err.code);
+              } finally {
+                fs.unlinkSync(linkPath);
+              }
+              try {
+                fs.unlinkSync(path.join(process.env.TEST_ROOT, "README.md"));
+                results.push("ALLOWED:unlink");
+              } catch (err) {
+                results.push("BLOCKED:" + err.code);
+              }
+              try {
+                fs.renameSync(path.join(process.env.TEST_ROOT, "README.md"), path.join(process.cwd(), "stolen.md"));
+                results.push("ALLOWED:rename");
+              } catch (err) {
+                results.push("BLOCKED:" + err.code);
+              }
               console.log(results.join("\\n"));
             `,
           ],
@@ -366,7 +449,7 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         });
         assert.equal(shareEscapeAttempts.code, 0, `stderr: ${shareEscapeAttempts.stderr}`);
         const escapeLines = shareEscapeAttempts.stdout.trim().split(/\r?\n/);
-        assert.equal(escapeLines.length, 5);
+        assert.equal(escapeLines.length, 8);
         for (const line of escapeLines) {
           assert.match(line, /^BLOCKED:EPERM$/);
         }
@@ -541,6 +624,21 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
             (err as { statusCode?: number; code?: string }).code === "INVALID_TURN_TOKEN",
         );
 
+        // Input validation checks: empty text, malformed query params, phase cap
+        const emptyTextRes = await fetch(`${server.url}/v1/jobs/${job.jobId}/stream`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${job.turnToken}`,
+          },
+          body: JSON.stringify({ text: "" }),
+        });
+        assert.equal(emptyTextRes.status, 400);
+        const badSinceRes = await fetch(`${server.url}/v1/swarms/swm-stream/streams?since=5abc`);
+        assert.equal(badSinceRes.status, 400);
+        const badLimitRes = await fetch(`${server.url}/v1/swarms/swm-stream/streams?limit=2xyz`);
+        assert.equal(badLimitRes.status, 400);
+
         const seqBeforeStream = store.getState().lastSeq;
         const ledgerSizeBefore = fs.statSync(store.ledgerPath).size;
 
@@ -601,6 +699,15 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         assert.equal(filtered.events.length, 1);
         assert.equal(filtered.events[0].seq, 8);
 
+        // Phase string is capped to 120 chars
+        await turnClient.streamJob(job.jobId, {
+          kind: "step",
+          phase: "p".repeat(500),
+          text: "phase-capped",
+        });
+        const cappedCheck = await admin.getSwarmStreams("swm-stream");
+        assert.equal(cappedCheck.events[cappedCheck.events.length - 1].phase?.length, 120);
+
         // Complete the job; subsequent stream posts must fail with 404 TURN_NOT_FOUND
         await turnClient.completeJob(job.jobId, {
           workerId: "w-stream",
@@ -617,6 +724,7 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         assert.match(dashHtml, /addEventListener\("turn_stream"/);
         assert.match(dashHtml, /\/streams\?limit=/);
         assert.match(dashHtml, /id="liveStreamPanel"/);
+        assert.doesNotMatch(dashHtml, /querySelector\('\[data-live-turn="' \+ wt\.turnId/);
         const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(dashHtml);
         assert.ok(scriptMatch);
         new Function(scriptMatch[1]);
@@ -795,6 +903,73 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       assert.ok(acpChunks.some((c) => c.kind === "tool" && c.text.includes("grep_search")));
       assert.ok(acpChunks.some((c) => c.kind === "delta" && c.text === "ACP streamed reply"));
 
+      // 4b. ACP multi-byte UTF-8 split across stdout & stderr chunks must not corrupt emojis
+      const mockAcpUtf8 = path.join(tmpRoot, "mock-acp-utf8.mjs");
+      fs.writeFileSync(
+        mockAcpUtf8,
+        `
+          import readline from "node:readline";
+          const rl = readline.createInterface({ input: process.stdin });
+          const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+          rl.on("line", (line) => {
+            const msg = JSON.parse(line);
+            if (msg.method === "initialize") {
+              send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "session/new") {
+              send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-utf8" } });
+            } else if (msg.method === "session/prompt") {
+              const payload = Buffer.from(JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "你好🚀世界" } } }
+              }) + "\\n", "utf8");
+              const emojiIdx = payload.indexOf(Buffer.from("🚀"));
+              process.stdout.write(payload.subarray(0, emojiIdx + 2));
+              setTimeout(() => {
+                process.stdout.write(payload.subarray(emojiIdx + 2));
+                const errBuf = Buffer.from("错误🔥日志", "utf8");
+                const fireIdx = errBuf.indexOf(Buffer.from("🔥"));
+                process.stderr.write(errBuf.subarray(0, fireIdx + 1));
+                setTimeout(() => {
+                  process.stderr.write(errBuf.subarray(fireIdx + 1));
+                  send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+                }, 10);
+              }, 10);
+            }
+          });
+        `,
+        "utf8",
+      );
+      const utf8Chunks: AgentStreamChunk[] = [];
+      const utf8Res = await acpAdapter.runTurn({
+        swarmId: "s1",
+        turnId: "t3b",
+        memberName: "coder-1",
+        role: "worker",
+        profile: {
+          id: "acp-utf8",
+          driver: "acp",
+          description: "mock acp utf8",
+          command: [process.execPath, mockAcpUtf8],
+        },
+        cwd: repoDir,
+        stateDir,
+        prompt: "hi",
+        contextFile: path.join(stateDir, "ctx.md"),
+        apiUrl: "http://127.0.0.1:1",
+        turnToken: "tok",
+        sessionRef: null,
+        onStream: (c) => utf8Chunks.push(c),
+      });
+      assert.equal(utf8Res.text, "你好🚀世界");
+      assert.equal(
+        utf8Chunks
+          .filter((c) => c.kind === "stderr")
+          .map((c) => c.text)
+          .join(""),
+        "错误🔥日志",
+      );
+
       // 5. End-to-end SwarmSupervisor + SwarmPullWorker SSE live streaming
       const store = new EventSourcedStore(stateDir);
       const server = await startKernelHttpServer({ store, port: 0 });
@@ -882,6 +1057,90 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
             (m) => m.event === "turn_stream" && m.data.includes("swm-pw-stream"),
           ),
         );
+
+        // 5c. Buffered stream chunks emitted right before an adapter throws MUST be flushed in both Supervisor & PullWorker
+        const unregThrow = registerScriptHandler("throw-after-stream", async (input) => {
+          input.onStream?.({ kind: "step", phase: "pre_crash", text: "buffered before throw" });
+          throw new Error("mid_turn_throw");
+        });
+        const throwRegistry = new ProfileRegistry({
+          "throw-stream": {
+            id: "throw-stream",
+            driver: "script",
+            description: "throws after stream",
+            config: { handler: "throw-after-stream" },
+          },
+        });
+        try {
+          await client.createSwarm({
+            swarmId: "swm-sup-throw",
+            title: "Supervisor Throw Flush",
+            goal: "Flush stream before FailTurn",
+            rootWorkspace: repoDir,
+            coordinatorProfile: "throw-stream",
+          });
+          const throwSup = new SwarmSupervisor({
+            store,
+            registry: throwRegistry,
+            apiUrl: server.url,
+            stallPollMs: 5000,
+            crashBackoffMs: 5000,
+          });
+          throwSup.start();
+          try {
+            await waitUntil(
+              () =>
+                Object.values(store.getState().swarms["swm-sup-throw"].turns).some(
+                  (t) => t.status === "failed",
+                ),
+              4000,
+            );
+          } finally {
+            await throwSup.stop();
+          }
+          const supThrowStreams = await client.getSwarmStreams("swm-sup-throw");
+          assert.ok(
+            supThrowStreams.events.some((e) => e.text === "buffered before throw"),
+            "Supervisor dropped buffered stream chunks on adapter throw",
+          );
+
+          await client.createSwarm({
+            swarmId: "swm-pw-throw",
+            title: "PullWorker Throw Flush",
+            goal: "Flush stream before failJob",
+            rootWorkspace: repoDir,
+            coordinatorProfile: "throw-stream",
+          });
+          const throwPw = new SwarmPullWorker({
+            apiUrl: server.url,
+            registry: throwRegistry,
+            swarmId: "swm-pw-throw",
+            profiles: ["throw-stream"],
+            pollIntervalMs: 30,
+            leaseMs: 10_000,
+            heartbeatIntervalMs: 2000,
+            crashBackoffMs: 5000,
+          });
+          throwPw.start();
+          try {
+            await waitUntil(
+              () =>
+                Object.values(store.getState().swarms["swm-pw-throw"].turns).some(
+                  (t) => t.status === "failed",
+                ),
+              4000,
+            );
+          } finally {
+            await throwPw.stop();
+          }
+          const pwThrowStreams = await client.getSwarmStreams("swm-pw-throw");
+          assert.ok(
+            pwThrowStreams.events.some((e) => e.text === "buffered before throw"),
+            "PullWorker dropped buffered stream chunks on adapter throw",
+          );
+        } finally {
+          unregThrow();
+        }
       } finally {
         await supervisor.stop();
         sse.close();
@@ -1018,13 +1277,51 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       assert.equal(storeAhead.getLoadStats().replayedLedgerEvents, 6);
       assert.equal(storeAhead.getState().lastSeq, 6);
 
-      // Fallback #4: missing snapshot.json -> clean full replay
+      // Fallback #4: corrupted swarm structure missing channels/limits -> full ledger replay (never crash on dispatch)
+      const missingFieldsSnap = JSON.parse(
+        JSON.stringify({
+          version: SNAPSHOT_VERSION,
+          snapshotSeq: 6,
+          state: store1.getState(),
+          idempotencyKeys: [],
+        }),
+      );
+      delete missingFieldsSnap.state.swarms["s-snap"].channels;
+      delete missingFieldsSnap.state.swarms["s-snap"].limits;
+      fs.writeFileSync(store1.snapshotPath, JSON.stringify(missingFieldsSnap), "utf8");
+      const storeMissingFields = new EventSourcedStore(tmpDir);
+      assert.equal(storeMissingFields.getLoadStats().loadedFromSnapshot, false);
+      assert.equal(storeMissingFields.getLoadStats().replayedLedgerEvents, 6);
+      assert.ok(storeMissingFields.getState().swarms["s-snap"].channels.main);
+
+      // Fallback #5: missing snapshot.json -> clean full replay
       fs.unlinkSync(store1.snapshotPath);
       const storeNoSnap = new EventSourcedStore(tmpDir);
       assert.equal(storeNoSnap.getLoadStats().loadedFromSnapshot, false);
       assert.equal(storeNoSnap.getLoadStats().replayedLedgerEvents, 6);
       assert.equal(storeNoSnap.getLoadStats().fallbackReason, undefined);
       assert.equal(storeNoSnap.getState().lastSeq, 6);
+
+      // Auto-snapshot failure during dispatch must NOT abort dispatch or skip listeners after ledger commit
+      const failSnapDir = path.join(tmpDir, "auto-snap-fail");
+      fs.mkdirSync(failSnapDir, { recursive: true });
+      const failSnapStore = new EventSourcedStore(failSnapDir, { snapshotIntervalEvents: 2 });
+      fs.mkdirSync(failSnapStore.snapshotPath); // forces EISDIR on renameSync
+      let notified = 0;
+      failSnapStore.subscribe(() => {
+        notified += 1;
+      });
+      const committed = failSnapStore.dispatch({
+        type: "CreateSwarm",
+        swarmId: "s-auto-fail",
+        title: "Auto Snapshot Failure Resilience",
+        goal: "Ensure dispatch still notifies listeners",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+      });
+      assert.equal(committed.length, 2);
+      assert.equal(failSnapStore.getState().lastSeq, 2);
+      assert.equal(notified, 1);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

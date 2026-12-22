@@ -823,6 +823,9 @@ export class SwarmSupervisor {
       });
     } catch (err) {
       if (!this.started) return;
+      if (!signal.aborted) {
+        await streamPublisher.flush().catch(() => {});
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.onLog(`turn ${turn.turnId} (@${member.name}) error: ${message}`);
       const classified = classifyDriverError({ error: message });

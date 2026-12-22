@@ -8,6 +8,7 @@ export interface TurnStreamPublisherOptions {
   flushIntervalMs?: number;
   maxBatchSize?: number;
   maxChunkChars?: number;
+  maxQueueSize?: number;
   onError?: (err: unknown) => void;
 }
 
@@ -20,6 +21,7 @@ export class TurnStreamPublisher {
   private readonly flushIntervalMs: number;
   private readonly maxBatchSize: number;
   private readonly maxChunkChars: number;
+  private readonly maxQueueSize: number;
   private readonly onError?: (err: unknown) => void;
 
   private queue: StreamChunkInput[];
@@ -34,6 +36,7 @@ export class TurnStreamPublisher {
     this.flushIntervalMs = Math.max(10, options.flushIntervalMs ?? 50);
     this.maxBatchSize = Math.min(50, Math.max(1, options.maxBatchSize ?? 8));
     this.maxChunkChars = Math.min(4000, Math.max(64, options.maxChunkChars ?? 2000));
+    this.maxQueueSize = Math.max(this.maxBatchSize, options.maxQueueSize ?? 200);
     this.onError = options.onError;
 
     this.queue = [];
@@ -66,6 +69,9 @@ export class TurnStreamPublisher {
         text,
         timestampMs,
       });
+      if (this.queue.length > this.maxQueueSize) {
+        this.queue.splice(0, this.queue.length - this.maxQueueSize);
+      }
     }
 
     if (this.queue.length >= this.maxBatchSize) {
@@ -109,8 +115,26 @@ export class TurnStreamPublisher {
           });
         } catch (err) {
           this.onError?.(err);
-          // Do not spin-retry telemetry on closed/completed turns
-          if (this.stopped) break;
+          const status =
+            err && typeof err === "object" && "statusCode" in err
+              ? (err as { statusCode?: unknown }).statusCode
+              : undefined;
+          const code =
+            err && typeof err === "object" && "code" in err
+              ? (err as { code?: unknown }).code
+              : undefined;
+          // Stop permanently if the turn closed or auth was revoked
+          if (
+            this.stopped ||
+            status === 404 ||
+            status === 403 ||
+            code === "TURN_NOT_FOUND" ||
+            code === "INVALID_TURN_TOKEN" ||
+            code === "FORBIDDEN_ACTION"
+          ) {
+            this.stop();
+            break;
+          }
         }
       }
     };
