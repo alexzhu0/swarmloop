@@ -16,7 +16,7 @@ import {
 import { getWorkspaceGitSummary } from "../workspace/git-worktree.ts";
 import type { SandboxMode } from "../workspace/sandbox.ts";
 import type { ProfileRegistry } from "../adapters/agents/registry.ts";
-import { classifyDriverError } from "../adapters/agents/types.ts";
+import { classifyDriverError, reapOrphanedTurnProcesses } from "../adapters/agents/types.ts";
 import type { ChannelNotifier } from "../adapters/channels/desktop.ts";
 import { evaluateTurnStopHooks, isDoneClaimText } from "./stop-hooks.ts";
 import { TurnStreamPublisher } from "./stream-publisher.ts";
@@ -102,6 +102,7 @@ export class SwarmSupervisor {
     this.started = true;
 
     this.store.recoverOrphanedTurns();
+    void reapOrphanedTurnProcesses(this.store.stateDir).catch(() => {});
 
     this.unsubscribe = this.store.subscribe((events) => {
       for (const ev of events) {
@@ -606,6 +607,11 @@ export class SwarmSupervisor {
         forkSource && forkSource.profile === member.profile
           ? forkSource.sessionRef
           : null;
+
+      await reapOrphanedTurnProcesses(this.store.stateDir, {
+        swarmId,
+        memberName: member.name,
+      }).catch(() => {});
 
       const output = await adapter.runTurn({
         swarmId,

@@ -5,6 +5,7 @@ import {
   buildTurnEnv,
   classifyDriverError,
   killProcessGroup,
+  registerTrackedTurnProcess,
   resolveTurnSandboxConfig,
   type AgentAdapter,
   type AgentTurnInput,
@@ -54,6 +55,18 @@ export const acpAdapter: AgentAdapter = {
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
+
+    const releaseTrackedProc =
+      input.stateDir && child.pid
+        ? registerTrackedTurnProcess({
+            stateDir: input.stateDir,
+            childPid: child.pid,
+            pgid: child.pid,
+            swarmId: input.swarmId,
+            memberName: input.memberName,
+            turnId: input.turnId,
+          })
+        : () => {};
 
     const stderrChunks: Buffer[] = [];
     const stdoutDecoder = new StringDecoder("utf8");
@@ -235,9 +248,13 @@ export const acpAdapter: AgentAdapter = {
       }
     };
 
-    child.on("error", (err) => failAll(err));
+    child.on("error", (err) => {
+      releaseTrackedProc();
+      failAll(err);
+    });
     child.on("close", (code) => {
       closed = true;
+      releaseTrackedProc();
       cancelKillEscalation?.();
       cancelKillEscalation = undefined;
       const remOut = stdoutDecoder.end();

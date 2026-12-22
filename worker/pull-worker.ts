@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { ProfileRegistry } from "../adapters/agents/registry.ts";
-import { classifyDriverError } from "../adapters/agents/types.ts";
+import { classifyDriverError, reapOrphanedTurnProcesses } from "../adapters/agents/types.ts";
 import { hasTurnAuthoredBoardAction } from "../kernel/query.ts";
 import type { SwarmState, TurnErrorKind } from "../kernel/types.ts";
 import { SwarmHttpClient, type ClaimedJob } from "../protocol/client.ts";
@@ -196,6 +196,10 @@ export class SwarmPullWorker {
     if (this.started) return;
     this.stopping = false;
     this.started = true;
+    void reapOrphanedTurnProcesses(this.stateDir, {
+      swarmId: this.swarmId,
+      memberName: this.memberName,
+    }).catch(() => {});
     this.scheduleNextPoll(0);
   }
 
@@ -530,6 +534,11 @@ export class SwarmPullWorker {
         member.forkFrom && member.turnCount === 0 ? swarm.members[member.forkFrom] : undefined;
       const forkSessionRef =
         forkSource && forkSource.profile === member.profile ? forkSource.sessionRef : null;
+
+      await reapOrphanedTurnProcesses(this.stateDir, {
+        swarmId: job.swarmId,
+        memberName: job.memberName,
+      }).catch(() => {});
 
       const output = await adapter.runTurn({
         swarmId: job.swarmId,

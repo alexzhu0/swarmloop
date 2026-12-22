@@ -11,6 +11,7 @@ import { registerScriptHandler } from "../adapters/agents/script.ts";
 import {
   classifyDriverError,
   parseRetryAfterMs,
+  reapOrphanedTurnProcesses,
   spawnProcess,
 } from "../adapters/agents/types.ts";
 import { startKernelHttpServer } from "../kernel/http.ts";
@@ -2320,6 +2321,124 @@ rl.on("line", (line) => {
       assert.equal(evalRes.ok, true, "verifier should not drop completed review due to parallel peer mention");
       assert.equal(evalRes.newMentionsDuringTurn.length, 1);
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reaps orphaned detached grandchild process groups after parent worker SIGKILL without harming live owners", async () => {
+    if (process.platform === "win32") return;
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-orphan-reap-"));
+    const stateDir = path.join(tmpRoot, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const childPidFile = path.join(tmpRoot, "grandchild.pid");
+    const typesModUrl = new URL("../adapters/agents/types.ts", import.meta.url).href;
+
+    const launcherScript = `
+      import fs from "node:fs";
+      import { spawnProcess } from ${JSON.stringify(typesModUrl)};
+      const childCode = [
+        'const fs = require("node:fs");',
+        'process.on("SIGTERM", () => {});',
+        'fs.writeFileSync(' + JSON.stringify(${JSON.stringify(childPidFile)}) + ', String(process.pid), "utf8");',
+        'setInterval(() => {}, 1000);',
+      ].join("\\n");
+      void spawnProcess({
+        program: process.execPath,
+        args: ["-e", childCode],
+        cwd: ${JSON.stringify(tmpRoot)},
+        env: { ...process.env },
+        processTracking: {
+          stateDir: ${JSON.stringify(stateDir)},
+          swarmId: "swm-reap",
+          memberName: "coder",
+          turnId: "turn-victim-1",
+        },
+      });
+      setInterval(() => {}, 1000);
+    `;
+    const launcherPath = path.join(tmpRoot, "victim-worker.mjs");
+    fs.writeFileSync(launcherPath, launcherScript, "utf8");
+
+    const victim = spawn(process.execPath, [launcherPath], { stdio: "ignore" });
+    try {
+      // Wait for grandchild to start and register its active-procs tracking file
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && !fs.existsSync(childPidFile)) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(fs.existsSync(childPidFile), "detached grandchild should write its pid");
+      const grandchildPid = Number.parseInt(fs.readFileSync(childPidFile, "utf8").trim(), 10);
+      assert.ok(grandchildPid > 0);
+
+      // While victim owner is STILL ALIVE, reaper must NOT touch the live process group
+      const beforeKill = await reapOrphanedTurnProcesses(stateDir, {
+        swarmId: "swm-reap",
+        memberName: "coder",
+        graceMs: 100,
+      });
+      assert.equal(beforeKill.reaped.length, 0, "reaper must never kill active process groups whose owner is alive");
+      process.kill(grandchildPid, 0);
+
+      // Abruptly SIGKILL parent victim worker (simulating OOM / sudden machine crash)
+      process.kill(victim.pid!, "SIGKILL");
+      const deathDeadline = Date.now() + 3_000;
+      while (Date.now() < deathDeadline) {
+        try {
+          process.kill(victim.pid!, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch {
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Confirm detached grandchild survived parent SIGKILL reparented to PID 1
+      let survived = false;
+      try {
+        process.kill(grandchildPid, 0);
+        survived = true;
+      } catch {
+        survived = false;
+      }
+      assert.equal(survived, true, "detached grandchild survives parent SIGKILL before reaping");
+
+      // Run reaper -> must escalate SIGTERM -> SIGKILL on -pgid and clean up active-procs file
+      const afterKill = await reapOrphanedTurnProcesses(stateDir, {
+        swarmId: "swm-reap",
+        memberName: "coder",
+        graceMs: 120,
+      });
+      assert.equal(afterKill.reaped.length, 1, "reaper must terminate orphaned detached process group");
+      assert.equal(afterKill.reaped[0].childPid, grandchildPid);
+
+      let aliveAfterReap = true;
+      try {
+        process.kill(grandchildPid, 0);
+      } catch {
+        aliveAfterReap = false;
+      }
+      assert.equal(aliveAfterReap, false, "orphaned grandchild must be dead after reaping");
+    } finally {
+      try {
+        if (victim.pid) process.kill(victim.pid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+      if (fs.existsSync(childPidFile)) {
+        const gpid = Number.parseInt(fs.readFileSync(childPidFile, "utf8").trim(), 10);
+        if (gpid > 0) {
+          try {
+            process.kill(-gpid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+          try {
+            process.kill(gpid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

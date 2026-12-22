@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -105,6 +105,247 @@ export interface SpawnResult {
   aborted?: boolean;
 }
 
+export interface TrackedTurnProcess {
+  ownerPid: number;
+  childPid: number;
+  pgid: number;
+  swarmId?: string;
+  memberName?: string;
+  turnId?: string;
+  startedAtMs: number;
+}
+
+export interface TurnProcessTrackingOptions {
+  stateDir: string;
+  swarmId?: string;
+  memberName?: string;
+  turnId?: string;
+}
+
+export interface ReapOrphanedProcessesResult {
+  reaped: TrackedTurnProcess[];
+  removedStaleFiles: number;
+}
+
+function getActiveProcsDir(stateDir: string): string {
+  return path.join(path.resolve(stateDir), "active-procs");
+}
+
+function deriveStateDirFromContextFile(contextFile: string | undefined): string | undefined {
+  if (!contextFile) return undefined;
+  const resolved = path.resolve(contextFile);
+  const swarmDir = path.dirname(resolved);
+  const contextDir = path.dirname(swarmDir);
+  if (path.basename(contextDir) !== "context") return undefined;
+  return path.dirname(contextDir);
+}
+
+function isPosixPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+function isPosixProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0 || process.platform === "win32") return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+function hasOrphanedProcessInGroup(pgid: number, childPid: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    const out = execFileSync("ps", ["-axo", "pid=,ppid=,pgid="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    for (const line of out.split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+      if (!m) continue;
+      const pid = Number.parseInt(m[1], 10);
+      const ppid = Number.parseInt(m[2], 10);
+      const rowPgid = Number.parseInt(m[3], 10);
+      if (rowPgid === pgid && (ppid === 1 || (pid === childPid && ppid === 1))) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function registerTrackedTurnProcess(params: {
+  stateDir: string;
+  childPid: number;
+  pgid: number;
+  swarmId?: string;
+  memberName?: string;
+  turnId?: string;
+}): () => void {
+  if (process.platform === "win32" || !Number.isInteger(params.childPid) || params.childPid <= 0) {
+    return () => {};
+  }
+  const dir = getActiveProcsDir(params.stateDir);
+  const safeTurn = (params.turnId ?? "turn").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 48);
+  const filePath = path.join(dir, `pgid-${params.pgid}-${safeTurn}.json`);
+  const record: TrackedTurnProcess = {
+    ownerPid: process.pid,
+    childPid: params.childPid,
+    pgid: params.pgid,
+    ...(params.swarmId ? { swarmId: params.swarmId } : {}),
+    ...(params.memberName ? { memberName: params.memberName } : {}),
+    ...(params.turnId ? { turnId: params.turnId } : {}),
+    startedAtMs: Date.now(),
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(record), "utf8");
+  } catch {
+    return () => {};
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // best effort cleanup
+    }
+  };
+}
+
+export async function reapOrphanedTurnProcesses(
+  stateDir: string,
+  options?: { swarmId?: string; memberName?: string; graceMs?: number },
+): Promise<ReapOrphanedProcessesResult> {
+  if (process.platform === "win32" || !stateDir) {
+    return { reaped: [], removedStaleFiles: 0 };
+  }
+  const dir = getActiveProcsDir(stateDir);
+  if (!fs.existsSync(dir)) {
+    return { reaped: [], removedStaleFiles: 0 };
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return { reaped: [], removedStaleFiles: 0 };
+  }
+
+  const graceMs = Math.max(20, options?.graceMs ?? 300);
+  const reaped: TrackedTurnProcess[] = [];
+  let removedStaleFiles = 0;
+
+  for (const name of entries) {
+    const filePath = path.join(dir, name);
+    let record: TrackedTurnProcess;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<TrackedTurnProcess>;
+      if (
+        typeof parsed.ownerPid !== "number" ||
+        typeof parsed.childPid !== "number" ||
+        typeof parsed.pgid !== "number"
+      ) {
+        fs.rmSync(filePath, { force: true });
+        removedStaleFiles += 1;
+        continue;
+      }
+      record = {
+        ownerPid: parsed.ownerPid,
+        childPid: parsed.childPid,
+        pgid: parsed.pgid,
+        swarmId: typeof parsed.swarmId === "string" ? parsed.swarmId : undefined,
+        memberName: typeof parsed.memberName === "string" ? parsed.memberName : undefined,
+        turnId: typeof parsed.turnId === "string" ? parsed.turnId : undefined,
+        startedAtMs: typeof parsed.startedAtMs === "number" ? parsed.startedAtMs : 0,
+      };
+    } catch {
+      try {
+        fs.rmSync(filePath, { force: true });
+        removedStaleFiles += 1;
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+
+    if (options?.swarmId && record.swarmId && record.swarmId !== options.swarmId) continue;
+    if (options?.memberName && record.memberName && record.memberName !== options.memberName) continue;
+
+    // Never touch process groups owned by a still-living worker/supervisor process
+    if (record.ownerPid === process.pid || isPosixPidAlive(record.ownerPid)) {
+      continue;
+    }
+
+    // Owner worker is dead (e.g., SIGKILL / OOM). If the detached child PGID already exited, clean up file.
+    if (!isPosixProcessGroupAlive(record.pgid)) {
+      try {
+        fs.rmSync(filePath, { force: true });
+        removedStaleFiles += 1;
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+
+    // Confirm the live process group is genuinely orphaned (reparented to PID 1) to avoid PID reuse hazards.
+    if (!hasOrphanedProcessInGroup(record.pgid, record.childPid)) {
+      try {
+        fs.rmSync(filePath, { force: true });
+        removedStaleFiles += 1;
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+
+    try {
+      process.kill(-record.pgid, "SIGTERM");
+    } catch {
+      // ignore if already gone
+    }
+
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline && isPosixProcessGroupAlive(record.pgid)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    if (isPosixProcessGroupAlive(record.pgid)) {
+      try {
+        process.kill(-record.pgid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+      const killDeadline = Date.now() + 500;
+      while (Date.now() < killDeadline && isPosixProcessGroupAlive(record.pgid)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+
+    reaped.push(record);
+    try {
+      fs.rmSync(filePath, { force: true });
+      removedStaleFiles += 1;
+    } catch {
+      // ignore
+    }
+  }
+
+  return { reaped, removedStaleFiles };
+}
+
 export function killProcessGroup(child: ChildProcess, graceMs = 3_000): () => void {
   const pid = child.pid;
   const sendSig = (sig: NodeJS.Signals) => {
@@ -202,6 +443,7 @@ export function spawnProcess(params: {
   inactivityTimeoutMs?: number;
   killGraceMs?: number;
   sandbox?: SandboxLaunchConfig;
+  processTracking?: TurnProcessTrackingOptions;
   onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
   signal?: AbortSignal;
 }): Promise<SpawnResult> {
@@ -226,6 +468,22 @@ export function spawnProcess(params: {
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
+
+    const trackingStateDir =
+      params.processTracking?.stateDir ??
+      params.sandbox?.stateDir ??
+      deriveStateDirFromContextFile(params.env.SWARMLOOP_CONTEXT_FILE);
+    const releaseTrackedProc =
+      trackingStateDir && child.pid
+        ? registerTrackedTurnProcess({
+            stateDir: trackingStateDir,
+            childPid: child.pid,
+            pgid: child.pid,
+            swarmId: params.processTracking?.swarmId ?? params.env.SWARMLOOP_SWARM_ID,
+            memberName: params.processTracking?.memberName ?? params.env.SWARMLOOP_MEMBER,
+            turnId: params.processTracking?.turnId ?? params.env.SWARMLOOP_TURN_ID,
+          })
+        : () => {};
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -258,6 +516,7 @@ export function spawnProcess(params: {
     };
 
     const cleanup = () => {
+      releaseTrackedProc();
       if (wallTimer) {
         clearTimeout(wallTimer);
         wallTimer = undefined;
