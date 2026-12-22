@@ -20,6 +20,7 @@ import {
 import { SwarmHttpClient } from "../protocol/client.ts";
 import { renderDashboardHtml } from "../ui/dashboard.ts";
 import { SwarmPullWorker } from "../worker/pull-worker.ts";
+import { resolveTscToolchain } from "../scripts/typecheck.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -527,6 +528,39 @@ describe("Phase 1 Engineering Gate Closure", () => {
           err.code === "SCHEMA_VERSION_UNSUPPORTED" &&
           /SCHEMA_VERSION_UNSUPPORTED/.test(err.message),
       );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolveTscToolchain auto-discovers main repo sibling .tools from a linked git worktree", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-tsc-wt-"));
+    try {
+      const mainRepo = path.join(tmpDir, "repo");
+      const toolsDir = path.join(tmpDir, ".tools");
+      const tscBinName = process.platform === "win32" ? "tsc.cmd" : "tsc";
+      const tscBinPath = path.join(toolsDir, "node_modules", ".bin", tscBinName);
+      const typesNodeDir = path.join(toolsDir, "node_modules", "@types", "node");
+      const wtGitDir = path.join(mainRepo, ".git", "worktrees", "author-a");
+      const worktreeDir = path.join(tmpDir, "isolated-state", "workspaces", "swm-1", "author-a");
+
+      fs.mkdirSync(path.dirname(tscBinPath), { recursive: true });
+      fs.mkdirSync(typesNodeDir, { recursive: true });
+      fs.mkdirSync(wtGitDir, { recursive: true });
+      fs.mkdirSync(worktreeDir, { recursive: true });
+      fs.writeFileSync(tscBinPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(wtGitDir, "commondir"), "../..\n", "utf8");
+      fs.writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+
+      const resolved = resolveTscToolchain({
+        repoRoot: worktreeDir,
+        toolsDir: "",
+        pathEnv: "",
+      });
+      assert.equal(resolved.found, true);
+      assert.equal(resolved.source, "sibling_tools");
+      assert.equal(resolved.tscPath, tscBinPath);
+      assert.equal(resolved.typeRoots, path.join(toolsDir, "node_modules", "@types"));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

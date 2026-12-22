@@ -54,6 +54,14 @@ export interface ProfileSummary {
   description: string;
 }
 
+export interface WebhookCardCallbackPayload {
+  swarmId: string;
+  cardId: string;
+  selectedOption: string;
+  answeredBy?: string;
+  comment?: string;
+}
+
 export interface KernelHttpOptions {
   store: EventSourcedStore;
   host?: string;
@@ -64,6 +72,11 @@ export interface KernelHttpOptions {
   renderDashboard?: () => string;
   maxStreamEventsPerSwarm?: number;
   watchdogIntervalMs?: number;
+  webhookSecret?: string;
+  parseWebhookCardCallback?: (
+    rawBody: string,
+    headers: Record<string, string | string[] | undefined>,
+  ) => WebhookCardCallbackPayload;
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -242,6 +255,7 @@ function parseOptionalUsage(raw: unknown): TokenUsage | undefined {
   const inRaw = raw.inputTokens;
   const outRaw = raw.outputTokens;
   const costRaw = raw.costUsd;
+  const ctxRaw = raw.contextInputTokens;
   if (inRaw !== undefined && (typeof inRaw !== "number" || !Number.isFinite(inRaw) || inRaw < 0)) {
     throw new ValidationError("Field 'usage.inputTokens' must be a non-negative number.");
   }
@@ -251,10 +265,14 @@ function parseOptionalUsage(raw: unknown): TokenUsage | undefined {
   if (costRaw !== undefined && (typeof costRaw !== "number" || !Number.isFinite(costRaw) || costRaw < 0)) {
     throw new ValidationError("Field 'usage.costUsd' must be a non-negative number.");
   }
+  if (ctxRaw !== undefined && (typeof ctxRaw !== "number" || !Number.isFinite(ctxRaw) || ctxRaw < 0)) {
+    throw new ValidationError("Field 'usage.contextInputTokens' must be a non-negative number.");
+  }
   return {
     inputTokens: inRaw !== undefined ? Math.floor(inRaw) : 0,
     outputTokens: outRaw !== undefined ? Math.floor(outRaw) : 0,
     ...(costRaw !== undefined ? { costUsd: costRaw } : {}),
+    ...(ctxRaw !== undefined ? { contextInputTokens: Math.floor(ctxRaw) } : {}),
   };
 }
 
@@ -358,18 +376,24 @@ function verifyJobAuth(
   );
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
+
+async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > 2 * 1024 * 1024) {
+    if (total > MAX_REQUEST_BODY_BYTES) {
       throw new ValidationError("Request payload exceeds 2 MB limit.");
     }
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req)).trim();
   if (!raw) return {};
   let parsed: unknown;
   try {
@@ -381,6 +405,74 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     throw new ValidationError("Request body must be a JSON object.");
   }
   return parsed;
+}
+
+function extractHeaderValues(value: string | string[] | undefined): string[] {
+  if (typeof value === "string") return value.length > 0 ? [value] : [];
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+  }
+  return [];
+}
+
+function parseWebhookSignatureHex(signatureHeader: string): Buffer | null {
+  const trimmed = signatureHeader.trim();
+  if (!trimmed) return null;
+  let hex = trimmed;
+  if (/^sha256=/i.test(hex)) {
+    hex = hex.slice("sha256=".length).trim();
+  }
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) return null;
+  return Buffer.from(hex, "hex");
+}
+
+function verifyWebhookHmac(
+  rawBody: string,
+  signatureHeader: string | undefined,
+  secret: string,
+): boolean {
+  if (!signatureHeader || !secret) return false;
+  const provided = parseWebhookSignatureHex(signatureHeader);
+  if (!provided) return false;
+  const expected = crypto.createHmac("sha256", secret).update(rawBody, "utf8").digest();
+  if (provided.length !== expected.length) return false;
+  try {
+    return crypto.timingSafeEqual(provided, expected);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeWebhookCardCallback(raw: unknown): WebhookCardCallbackPayload {
+  if (!isRecord(raw)) {
+    throw new ValidationError("Webhook card callback payload must be an object.");
+  }
+  const swarmId = requireString(raw, "swarmId");
+  const cardId = requireString(raw, "cardId");
+  const selectedOption = requireString(raw, "selectedOption");
+  const answeredBy = optionalString(raw, "answeredBy");
+  const comment = optionalString(raw, "comment");
+  return {
+    swarmId,
+    cardId,
+    selectedOption,
+    ...(answeredBy ? { answeredBy } : {}),
+    ...(comment ? { comment } : {}),
+  };
+}
+
+function parseGenericWebhookCardCallback(rawBody: string): WebhookCardCallbackPayload {
+  const raw = rawBody.trim();
+  if (!raw) {
+    throw new ValidationError("Webhook card callback payload must not be empty.");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ValidationError("Invalid JSON webhook card callback payload.");
+  }
+  return normalizeWebhookCardCallback(parsed);
 }
 
 function resolveActorFromRequest(
@@ -417,6 +509,10 @@ export async function startKernelHttpServer(
   const port = options.port ?? 7788;
   const store = options.store;
   const operatorToken = options.operatorToken?.trim() || undefined;
+  const webhookSecret =
+    typeof options.webhookSecret === "string" && options.webhookSecret.length > 0
+      ? options.webhookSecret
+      : undefined;
   const sseClients = new Set<ServerResponse>();
   const waitCleanups = new Set<() => void>();
 
@@ -604,6 +700,55 @@ export async function startKernelHttpServer(
           swarms: Object.keys(store.getState().swarms).length,
           lastSeq: store.getState().lastSeq,
         });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/webhooks/cards") {
+        if (!webhookSecret) {
+          sendError(res, 503, "WEBHOOK_NOT_CONFIGURED", "Webhook callback endpoint is not configured.");
+          return;
+        }
+        const rawBody = await readRawBody(req);
+        const signatureCandidates = [
+          ...extractHeaderValues(req.headers["x-swarmloop-signature"]),
+          ...extractHeaderValues(req.headers["x-hub-signature-256"]),
+        ];
+        const hasValidSignature = signatureCandidates.some((candidate) =>
+          verifyWebhookHmac(rawBody, candidate, webhookSecret),
+        );
+        if (!hasValidSignature) {
+          sendError(res, 401, "INVALID_SIGNATURE", "Missing or invalid webhook signature.");
+          return;
+        }
+
+        let payload: WebhookCardCallbackPayload;
+        if (options.parseWebhookCardCallback) {
+          let parsedPayload: unknown;
+          try {
+            parsedPayload = options.parseWebhookCardCallback(
+              rawBody,
+              req.headers as Record<string, string | string[] | undefined>,
+            );
+          } catch (err) {
+            if (err instanceof ValidationError) throw err;
+            throw new ValidationError(
+              err instanceof Error ? err.message : "Invalid webhook card callback payload.",
+            );
+          }
+          payload = normalizeWebhookCardCallback(parsedPayload);
+        } else {
+          payload = parseGenericWebhookCardCallback(rawBody);
+        }
+
+        const events = store.dispatch({
+          type: "AnswerHumanCard",
+          swarmId: payload.swarmId,
+          cardId: payload.cardId,
+          selectedOption: payload.selectedOption,
+          answeredBy: payload.answeredBy ?? "human",
+          ...(payload.comment ? { comment: payload.comment } : {}),
+        });
+        sendJson(res, 200, { ok: true, events });
         return;
       }
 

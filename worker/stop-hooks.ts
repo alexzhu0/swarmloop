@@ -258,7 +258,10 @@ export function evaluateTurnStopHooks(params: {
     return false;
   });
 
-  if (claimsDone && newMentionsDuringTurn.length > 0) {
+  // Verifiers service a parallel review queue of independent authors; do not discard a
+  // completed audit just because another author finished mid-review (the kernel will
+  // immediately wake the verifier for the new mention on the next turn).
+  if (claimsDone && member.archetype !== "verifier" && newMentionsDuringTurn.length > 0) {
     const seqs = newMentionsDuringTurn.map((p) => p.seq);
     violations.push({
       code: "NEW_MENTIONS_ARRIVED",

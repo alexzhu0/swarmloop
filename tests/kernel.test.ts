@@ -1515,4 +1515,97 @@ describe("Pure Event-Sourced Swarm Kernel", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("uses contextInputTokens occupancy instead of cumulative billed inputTokens for session rotation", () => {
+    let st = createInitialStoreState();
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "CreateSwarm",
+        swarmId: "s-ctx-rot",
+        title: "Context Token Occupancy",
+        goal: "Avoid premature rotation on multi-step tool turns",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+        limits: { maxSessionInputTokens: 120_000 },
+      },
+      1000,
+      "c1",
+    ));
+    const claim1 = runPure(
+      st,
+      {
+        type: "ClaimNextTurn",
+        swarmId: "s-ctx-rot",
+        memberName: "coordinator",
+        turnTokenHash: "h1",
+      },
+      1001,
+      "t1",
+    );
+    st = claim1.state;
+    const t1 = claim1.events.find((e) => e.type === "TurnClaimed");
+    assert.ok(t1 && t1.type === "TurnClaimed");
+
+    // 25-step turn: cumulative billed inputTokens=1.6M, actual final context occupancy=65k (< 120k) -> NO rotation
+    const comp1 = runPure(
+      st,
+      {
+        type: "CompleteTurn",
+        swarmId: "s-ctx-rot",
+        turnId: t1.payload.turn.turnId,
+        memberName: "coordinator",
+        sessionRef: { profile: "prof-a", sessionId: "sess-1" },
+        summary: "Step 1 done",
+        usage: { inputTokens: 1_634_454, outputTokens: 28_453, contextInputTokens: 65_000 },
+      },
+      1002,
+      "d1",
+    );
+    st = comp1.state;
+    assert.equal(comp1.events.some((e) => e.type === "MemberSessionRotated"), false);
+    assert.equal(st.swarms["s-ctx-rot"].members.coordinator.sessionInputTokens, 65_000);
+    assert.equal(st.swarms["s-ctx-rot"].members.coordinator.usage.inputTokens, 1_634_454);
+    assert.equal(st.swarms["s-ctx-rot"].members.coordinator.sessionRef?.sessionId, "sess-1");
+
+    // Next turn crosses context occupancy 125k >= 120k -> rotates cleanly
+    ({ state: st } = runPure(
+      st,
+      { type: "PostMessage", swarmId: "s-ctx-rot", actor: "human", body: "@coordinator next step" },
+      1003,
+      "p2",
+    ));
+    const claim2 = runPure(
+      st,
+      {
+        type: "ClaimNextTurn",
+        swarmId: "s-ctx-rot",
+        memberName: "coordinator",
+        turnTokenHash: "h2",
+      },
+      1004,
+      "t2",
+    );
+    st = claim2.state;
+    const t2 = claim2.events.find((e) => e.type === "TurnClaimed");
+    assert.ok(t2 && t2.type === "TurnClaimed");
+    const comp2 = runPure(
+      st,
+      {
+        type: "CompleteTurn",
+        swarmId: "s-ctx-rot",
+        turnId: t2.payload.turn.turnId,
+        memberName: "coordinator",
+        sessionRef: { profile: "prof-a", sessionId: "sess-1" },
+        summary: "Step 2 done",
+        usage: { inputTokens: 300_000, outputTokens: 5_000, contextInputTokens: 125_000 },
+      },
+      1005,
+      "d2",
+    );
+    st = comp2.state;
+    assert.equal(comp2.events.some((e) => e.type === "MemberSessionRotated"), true);
+    assert.equal(st.swarms["s-ctx-rot"].members.coordinator.sessionRef, null);
+    assert.equal(st.swarms["s-ctx-rot"].members.coordinator.sessionRotationCount, 1);
+  });
 });

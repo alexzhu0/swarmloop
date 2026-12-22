@@ -18,7 +18,12 @@ import { listReadyMembers } from "../kernel/query.ts";
 import { EventSourcedStore } from "../kernel/store.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
 import { SwarmPullWorker } from "../worker/pull-worker.ts";
-import { findOwnershipViolations, isDoneClaimText, matchFileGlob } from "../worker/stop-hooks.ts";
+import {
+  evaluateTurnStopHooks,
+  findOwnershipViolations,
+  isDoneClaimText,
+  matchFileGlob,
+} from "../worker/stop-hooks.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
 import {
   getWorkspaceChangedFiles,
@@ -2261,6 +2266,60 @@ rl.on("line", (line) => {
     } finally {
       await server.close();
       for (const c of cleanups) c();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("allows verifier archetype to complete an audit without NEW_MENTIONS_ARRIVED dropping parallel peer reviews", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-verifier-hook-"));
+    try {
+      const store = new EventSourcedStore(path.join(tmpRoot, "state"));
+      store.dispatch({
+        type: "CreateSwarm",
+        swarmId: "swm-vh",
+        title: "Verifier Parallel Queue",
+        goal: "Test verifier stop-hook carveout",
+        rootWorkspace: tmpRoot,
+        coordinatorProfile: "script",
+      });
+      store.dispatch({
+        type: "AddMembers",
+        swarmId: "swm-vh",
+        actor: "coordinator",
+        baseName: "verifier",
+        archetype: "verifier",
+        profile: "script",
+        brief: "Audit author branches",
+        workspaceMode: "inherit",
+      });
+      const claim = store.dispatch({
+        type: "ClaimNextTurn",
+        swarmId: "swm-vh",
+        memberName: "verifier",
+        turnTokenHash: "vh-tok",
+      });
+      const claimed = claim.find((e) => e.type === "TurnClaimed");
+      assert.ok(claimed && claimed.type === "TurnClaimed");
+
+      // Second parallel author mentions @verifier mid-audit
+      store.dispatch({
+        type: "PostMessage",
+        swarmId: "swm-vh",
+        actor: "human",
+        body: "@verifier Second branch is ready for review",
+      });
+
+      const swarm = store.getState().swarms["swm-vh"];
+      const evalRes = evaluateTurnStopHooks({
+        swarm,
+        member: swarm.members.verifier,
+        turn: claimed.payload.turn,
+        claimsDone: true,
+        hasOpenApprovalCard: false,
+      });
+      assert.equal(evalRes.ok, true, "verifier should not drop completed review due to parallel peer mention");
+      assert.equal(evalRes.newMentionsDuringTurn.length, 1);
+    } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

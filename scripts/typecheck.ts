@@ -49,6 +49,34 @@ function findBinaryOnPath(binaryName: string, pathEnv: string): string | null {
   return null;
 }
 
+function resolveWorktreeMainRepoRoot(repoRoot: string): string | null {
+  const dotGitPath = path.join(repoRoot, ".git");
+  try {
+    const stat = fs.lstatSync(dotGitPath);
+    if (!stat.isFile()) return null;
+    const raw = fs.readFileSync(dotGitPath, "utf8").trim();
+    const match = /^gitdir:\s*(.+)$/.exec(raw);
+    if (!match) return null;
+    const gitDirRaw = match[1].trim();
+    const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(repoRoot, gitDirRaw);
+    const commonDirFile = path.join(gitDir, "commondir");
+    let commonDir: string | null = null;
+    if (fs.existsSync(commonDirFile)) {
+      const rel = fs.readFileSync(commonDirFile, "utf8").trim();
+      if (rel) commonDir = path.resolve(gitDir, rel);
+    }
+    if (!commonDir && path.basename(path.dirname(gitDir)) === "worktrees") {
+      commonDir = path.dirname(path.dirname(gitDir));
+    }
+    if (commonDir && path.basename(commonDir) === ".git") {
+      return path.dirname(commonDir);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveTscToolchain(options?: {
   repoRoot?: string;
   toolsDir?: string;
@@ -62,11 +90,16 @@ export function resolveTscToolchain(options?: {
   const localPrefix = repoRoot;
   const siblingToolsPrefix = path.resolve(repoRoot, "../.tools");
   const repoToolsPrefix = path.resolve(repoRoot, ".tools");
+  const mainRepoRoot = resolveWorktreeMainRepoRoot(repoRoot);
+  const mainRepoPrefixes = mainRepoRoot
+    ? [mainRepoRoot, path.resolve(mainRepoRoot, "../.tools"), path.resolve(mainRepoRoot, ".tools")]
+    : [];
 
   const typeRootCandidates: string[] = [
     path.join(localPrefix, "node_modules", "@types"),
     path.join(siblingToolsPrefix, "node_modules", "@types"),
     path.join(repoToolsPrefix, "node_modules", "@types"),
+    ...mainRepoPrefixes.map((p) => path.join(p, "node_modules", "@types")),
   ];
   if (envToolsDir) {
     typeRootCandidates.push(path.join(path.resolve(envToolsDir), "node_modules", "@types"));
@@ -99,8 +132,8 @@ export function resolveTscToolchain(options?: {
     };
   }
 
-  // (b) ../.tools/node_modules/.bin/tsc (or ./.tools/node_modules/.bin/tsc)
-  for (const prefix of [siblingToolsPrefix, repoToolsPrefix]) {
+  // (b) ../.tools/node_modules/.bin/tsc (or ./.tools/node_modules/.bin/tsc, or main repo's sibling .tools for linked worktrees)
+  for (const prefix of [siblingToolsPrefix, repoToolsPrefix, ...mainRepoPrefixes]) {
     const candidate = path.join(prefix, "node_modules", ".bin", binName);
     if (isExecutableFile(candidate)) {
       return {

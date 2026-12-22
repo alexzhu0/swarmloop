@@ -310,7 +310,7 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       assert.equal(okOut.error, undefined);
       assert.equal(okOut.text, "All tests pass @coordinator");
       assert.deepEqual(okOut.sessionRef, { profile: "dsh", sessionId: "session-777" });
-      assert.deepEqual(okOut.usage, { inputTokens: 200, outputTokens: 40 });
+      assert.deepEqual(okOut.usage, { inputTokens: 200, outputTokens: 40, contextInputTokens: 50 });
 
       // Parse final with error reason
       const errReasonOut = parseDshJsonlOutput(

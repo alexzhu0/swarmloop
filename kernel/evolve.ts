@@ -226,6 +226,9 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         summary: p.summary,
         usage: p.usage,
       };
+      const rawCtx = p.usage?.contextInputTokens;
+      const hasContextInputTokens =
+        typeof rawCtx === "number" && Number.isFinite(rawCtx) && rawCtx >= 0;
       const rawIn = p.usage?.inputTokens;
       const rawOut = p.usage?.outputTokens;
       const addIn =
@@ -238,7 +241,9 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         state: nextState,
         activeTurnId: null,
         sessionRef: p.sessionRef !== undefined ? p.sessionRef : member.sessionRef,
-        sessionInputTokens: (member.sessionInputTokens ?? 0) + addIn,
+        sessionInputTokens: hasContextInputTokens
+          ? Math.floor(rawCtx)
+          : (member.sessionInputTokens ?? 0) + addIn,
         pendingCheckpointHandoff: undefined,
         limitedUntilMs: undefined,
         consecutiveFailures: 0,

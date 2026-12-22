@@ -5,6 +5,7 @@ import path from "node:path";
 import { loadDefaultRegistry } from "../adapters/agents/registry.ts";
 import { DesktopChannel, type ChannelNotifier } from "../adapters/channels/desktop.ts";
 import { WebhookChannel, type WebhookTemplate } from "../adapters/channels/webhook.ts";
+import { parseCardCallbackPayload } from "../adapters/channels/webhook-callback.ts";
 import { isLoopbackHost, startKernelHttpServer } from "../kernel/http.ts";
 import { EventSourcedStore } from "../kernel/store.ts";
 import type { MemberArchetype, WorkspaceMode } from "../kernel/types.ts";
@@ -15,6 +16,7 @@ import { SwarmSupervisor } from "../worker/supervisor.ts";
 import { parseSandboxMode } from "../workspace/sandbox.ts";
 import { runDemo } from "./demo.ts";
 import { formatDoctorReport, runDoctor } from "./doctor.ts";
+import { runLogsCommand } from "./logs.ts";
 import { startMcpStdioServer } from "./mcp.ts";
 
 interface ParsedFlags {
@@ -75,6 +77,14 @@ function getStr(flags: ParsedFlags["flags"], key: string): string | undefined {
   return undefined;
 }
 
+function optionValue(flags: ParsedFlags["flags"], key: string): string | undefined {
+  const value = getStr(flags, key);
+  if (flags[key] !== undefined && !value?.trim()) {
+    throw new Error(`Missing value for --${key}.`);
+  }
+  return value;
+}
+
 function getArr(flags: ParsedFlags["flags"], key: string): string[] | undefined {
   const val = flags[key];
   if (Array.isArray(val)) return val;
@@ -86,7 +96,8 @@ function printHelp(): void {
   console.log(`swarmloop — Cross-Architecture Portable Multi-Agent Swarm Kernel
 
 Usage:
-  swarmloop up [--host 127.0.0.1] [--port 7788] [--operator-token <tok>] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]
+  swarmloop up [--host 127.0.0.1] [--port 7788] [--operator-token <tok>] [--webhook-secret <secret>] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]
+    Set SWARMLOOP_WEBHOOK_SECRET or --webhook-secret to enable signed POST /v1/webhooks/cards callbacks.
   swarmloop worker --api <url> [--operator-token <tok>] [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
   swarmloop doctor [--json]
   swarmloop demo
@@ -100,6 +111,9 @@ Usage:
   swarmloop complete --swarm <id> --summary "..."
   swarmloop status [--swarm <id>]
   swarmloop board --swarm <id> [--since 0]
+  swarmloop logs --swarm <id> [--lines 20] [--no-follow | --follow] [--api <url>] [--operator-token <tok>]
+    Show recent events and follow live output until Ctrl+C. Use --no-follow for history only.
+    Defaults to SWARMLOOP_API_URL and SWARMLOOP_OPERATOR_TOKEN when set.
   swarmloop wait --swarm <id> [--since 0] [--as <member>] [--all] [--timeout 30000]
   swarmloop why <swarmId> [turnId]
   swarmloop mcp
@@ -187,6 +201,25 @@ export async function runCli(argv: string[]): Promise<void> {
       return;
     }
 
+    case "logs": {
+      for (const key of ["follow", "no-follow"]) {
+        if (flags[key] !== undefined && flags[key] !== true) {
+          throw new Error(`--${key} does not take a value.`);
+        }
+      }
+      if (flags.follow && flags["no-follow"]) {
+        throw new Error("Choose either --follow or --no-follow.");
+      }
+      await runLogsCommand({
+        swarmId: optionValue(flags, "swarm") ?? "",
+        lines: optionValue(flags, "lines"),
+        follow: flags["no-follow"] !== true,
+        apiUrl: optionValue(flags, "api"),
+        operatorToken: optionValue(flags, "operator-token"),
+      });
+      return;
+    }
+
     case "up": {
       const host = getStr(flags, "host") ?? "127.0.0.1";
       const port = Number.parseInt(getStr(flags, "port") ?? process.env.SWARMLOOP_PORT ?? "7788", 10);
@@ -196,6 +229,9 @@ export async function runCli(argv: string[]): Promise<void> {
         path.join(os.homedir(), ".swarmloop");
       const profilesFile = getStr(flags, "profiles");
       const defaultCoordinator = getStr(flags, "coordinator") ?? "pi";
+      const webhookSecret = optionValue(flags, "webhook-secret") ?? process.env.SWARMLOOP_WEBHOOK_SECRET;
+      // Agent subprocesses inherit the environment and must not receive the signing key.
+      delete process.env.SWARMLOOP_WEBHOOK_SECRET;
       if (flags["operator-token"] === true) {
         throw new Error("Missing value for --operator-token.");
       }
@@ -264,6 +300,8 @@ export async function runCli(argv: string[]): Promise<void> {
         host,
         port,
         operatorToken,
+        webhookSecret: webhookSecret?.trim() ? webhookSecret : undefined,
+        parseWebhookCardCallback: parseCardCallbackPayload,
         defaultCoordinatorProfile: defaultCoordinator,
         listProfiles: () =>
           registry.list().map((p) => ({

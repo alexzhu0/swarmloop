@@ -84,6 +84,8 @@ export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   costUsd?: number;
+  /** Optional end-of-turn context-window occupancy (replaces cumulative billed inputTokens for session rotation). */
+  contextInputTokens?: number;
 }
 
 export interface ChannelInfo {

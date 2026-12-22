@@ -1029,10 +1029,15 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       const maxSessionInputTokens =
         swarm.limits.maxSessionInputTokens ?? DEFAULT_SWARM_LIMITS.maxSessionInputTokens;
       if (member && member.state !== "killed" && maxSessionInputTokens > 0) {
+        const rawCtx = command.usage?.contextInputTokens;
+        const hasContextInputTokens =
+          typeof rawCtx === "number" && Number.isFinite(rawCtx) && rawCtx >= 0;
         const rawIn = command.usage?.inputTokens;
         const addIn =
           typeof rawIn === "number" && Number.isFinite(rawIn) && rawIn > 0 ? Math.floor(rawIn) : 0;
-        const nextSessionInputTokens = (member.sessionInputTokens ?? 0) + addIn;
+        const nextSessionInputTokens = hasContextInputTokens
+          ? Math.floor(rawCtx)
+          : (member.sessionInputTokens ?? 0) + addIn;
         if (nextSessionInputTokens >= maxSessionInputTokens) {
           const previousSessionRef =
             command.sessionRef !== undefined ? command.sessionRef : member.sessionRef;

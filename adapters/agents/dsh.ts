@@ -184,6 +184,7 @@ export function parseDshJsonlOutput(
   let sessionId: string | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
+  let lastStepInputTokens: number | undefined;
   let lastText = "";
   let finalEvent: DshJsonlEvent | undefined;
   let errorEventMessage: string | undefined;
@@ -196,10 +197,12 @@ export function parseDshJsonlOutput(
       if (ev.type === "session" && typeof ev.sessionId === "string" && ev.sessionId) {
         sessionId = ev.sessionId;
       } else if (ev.type === "status" && ev.phase === "step_end" && ev.usage) {
-        inputTokens +=
+        const stepIn =
           (ev.usage.inputTokens ?? 0) +
           (ev.usage.cacheReadTokens ?? 0) +
           (ev.usage.cacheWriteTokens ?? 0);
+        inputTokens += stepIn;
+        lastStepInputTokens = stepIn;
         outputTokens += ev.usage.outputTokens ?? 0;
       } else if (ev.type === "text" && typeof ev.text === "string" && ev.text) {
         lastText = ev.text;
@@ -219,7 +222,11 @@ export function parseDshJsonlOutput(
   const sessionRef = sessionId ? { profile: profileId, sessionId } : undefined;
   const usage =
     inputTokens > 0 || outputTokens > 0
-      ? { inputTokens, outputTokens }
+      ? {
+          inputTokens,
+          outputTokens,
+          ...(lastStepInputTokens !== undefined ? { contextInputTokens: lastStepInputTokens } : {}),
+        }
       : undefined;
 
   if (finalEvent) {
