@@ -1,0 +1,206 @@
+import http from "node:http";
+import type { StoreState, SwarmState, WorkspaceMode } from "../kernel/types.ts";
+
+export interface SwarmClientOptions {
+  apiUrl: string;
+  token?: string;
+}
+
+export interface ActionResponse {
+  ok: boolean;
+  events?: unknown[];
+  result?: Record<string, unknown>;
+  error?: { code: string; message: string };
+}
+
+export class SwarmHttpClient {
+  readonly apiUrl: string;
+  readonly token?: string;
+
+  constructor(options: SwarmClientOptions) {
+    this.apiUrl = options.apiUrl.replace(/\/+$/, "");
+    this.token = options.token;
+  }
+
+  private async request<T>(method: string, urlPath: string, body?: unknown): Promise<T> {
+    const target = new URL(urlPath, this.apiUrl);
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+
+    return await new Promise<T>((resolve, reject) => {
+      const headers: Record<string, string> = {
+        accept: "application/json",
+      };
+      if (this.token) {
+        headers.authorization = `Bearer ${this.token}`;
+      }
+      if (payload !== undefined) {
+        headers["content-type"] = "application/json";
+        headers["content-length"] = String(Buffer.byteLength(payload));
+      }
+
+      const req = http.request(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname + target.search,
+          method,
+          headers,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            let parsed: unknown;
+            try {
+              parsed = raw ? JSON.parse(raw) : {};
+            } catch {
+              reject(new Error(`HTTP ${res.statusCode}: invalid JSON response: ${raw.slice(0, 200)}`));
+              return;
+            }
+            if ((res.statusCode ?? 500) >= 400) {
+              const errObj = parsed as { error?: { code?: string; message?: string } };
+              const msg = errObj.error?.message || raw || `HTTP ${res.statusCode}`;
+              const err = new Error(msg) as Error & { code?: string; statusCode?: number };
+              err.code = errObj.error?.code;
+              err.statusCode = res.statusCode;
+              reject(err);
+              return;
+            }
+            resolve(parsed as T);
+          });
+        },
+      );
+
+      req.on("error", reject);
+      if (payload !== undefined) {
+        req.write(payload);
+      }
+      req.end();
+    });
+  }
+
+  health(): Promise<{ ok: boolean; swarms: number }> {
+    return this.request("GET", "/v1/health");
+  }
+
+  getState(): Promise<StoreState> {
+    return this.request("GET", "/v1/state");
+  }
+
+  getProfiles(): Promise<{ profiles: Array<{ id: string; driver: string; description: string }> }> {
+    return this.request("GET", "/v1/profiles");
+  }
+
+  getSwarm(swarmId: string): Promise<SwarmState> {
+    return this.request("GET", `/v1/swarms/${encodeURIComponent(swarmId)}`);
+  }
+
+  getWhy(swarmId: string, turnId?: string): Promise<{ text: string }> {
+    const query = turnId ? `?turnId=${encodeURIComponent(turnId)}` : "";
+    return this.request("GET", `/v1/swarms/${encodeURIComponent(swarmId)}/why${query}`);
+  }
+
+  getWorkspaceDiff(
+    swarmId: string,
+    memberName: string,
+  ): Promise<{
+    clean: boolean;
+    modifiedFiles: string[];
+    unmergedCommits: string[];
+    diffStat: string;
+    diffPreview: string;
+  }> {
+    return this.request(
+      "GET",
+      `/v1/swarms/${encodeURIComponent(swarmId)}/workspaces/${encodeURIComponent(memberName)}/diff`,
+    );
+  }
+
+  createSwarm(input: {
+    swarmId?: string;
+    title: string;
+    goal: string;
+    rootWorkspace: string;
+    coordinatorProfile?: string;
+    coordinatorModel?: string;
+    initialMessage?: string;
+  }): Promise<{ swarmId: string; swarm: SwarmState }> {
+    return this.request("POST", "/v1/swarms", input);
+  }
+
+  action(
+    swarmId: string,
+    payload:
+      | {
+          action: "add";
+          actor?: string;
+          name: string;
+          profile?: string;
+          model?: string;
+          brief: string;
+          workspace?: WorkspaceMode;
+          fork?: string;
+          n?: number;
+          tasks?: string[];
+        }
+      | {
+          action: "post";
+          actor?: string;
+          body: string;
+          mentions?: string[];
+        }
+      | {
+          action: "model";
+          actor?: string;
+          name: string;
+          profile: string;
+          model?: string;
+          reason?: string;
+        }
+      | {
+          action: "kill";
+          actor?: string;
+          name: string;
+          merge?: boolean;
+          discard?: boolean;
+          reason?: string;
+        }
+      | {
+          action: "title";
+          actor?: string;
+          title: string;
+        }
+      | {
+          action: "ask";
+          actor?: string;
+          key: string;
+          title: string;
+          text: string;
+          options: string[];
+        }
+      | {
+          action: "answer";
+          cardId: string;
+          selectedOption: string;
+          answeredBy?: string;
+          comment?: string;
+        }
+      | {
+          action: "complete";
+          actor?: string;
+          summary: string;
+        }
+      | {
+          action: "external_event";
+          source: string;
+          summary: string;
+          targetMember?: string;
+          payloadLabel?: string;
+          payloadText: string;
+        },
+  ): Promise<ActionResponse> {
+    return this.request("POST", `/v1/swarms/${encodeURIComponent(swarmId)}/actions`, payload);
+  }
+}

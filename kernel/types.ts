@@ -1,0 +1,459 @@
+export const WorkspaceModes = {
+  Inherit: "inherit",
+  Share: "share",
+  Branch: "branch",
+} as const;
+export type WorkspaceMode = (typeof WorkspaceModes)[keyof typeof WorkspaceModes];
+
+export const MemberLifecycles = {
+  Waiting: "waiting",
+  Working: "working",
+  BlockedOnHuman: "blocked_on_human",
+  Stopped: "stopped",
+  Killed: "killed",
+} as const;
+export type MemberLifecycle = (typeof MemberLifecycles)[keyof typeof MemberLifecycles];
+
+export const TrustTiers = {
+  Human: "human",
+  Coordinator: "coordinator",
+  Worker: "worker",
+  ExternalData: "external_data",
+} as const;
+export type TrustTier = (typeof TrustTiers)[keyof typeof TrustTiers];
+
+export const SwarmStatuses = {
+  Active: "active",
+  PausedCircuitBreaker: "paused_circuit_breaker",
+  Completed: "completed",
+  Archived: "archived",
+} as const;
+export type SwarmStatus = (typeof SwarmStatuses)[keyof typeof SwarmStatuses];
+
+export type HandoffMode =
+  | "initial"
+  | "native_resume"
+  | "portable_handoff"
+  | "same_profile_fork";
+
+export type CircuitBreakerReason =
+  | "max_causal_hops"
+  | "pair_ping_pong"
+  | "max_total_turns";
+
+export interface SessionRef {
+  profile: string;
+  sessionId: string;
+  sessionFile?: string;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd?: number;
+}
+
+export interface MemberState {
+  name: string;
+  role: "coordinator" | "worker";
+  parentName: string;
+  profile: string;
+  model?: string;
+  previousProfile?: string;
+  workspaceMode: WorkspaceMode;
+  workspacePath: string;
+  branchName?: string;
+  brief: string;
+  taskSlice?: string;
+  forkFrom?: string;
+  state: MemberLifecycle;
+  boardCursor: number;
+  activeTurnId: string | null;
+  sessionRef: SessionRef | null;
+  createdAtMs: number;
+  turnCount: number;
+  usage: TokenUsage;
+}
+
+export interface DataAttachment {
+  id: string;
+  label: string;
+  filePath: string;
+  untrusted: boolean;
+}
+
+export type BoardPostKind =
+  | "brief"
+  | "message"
+  | "card_ask"
+  | "card_answer"
+  | "system_notice"
+  | "external_event";
+
+export interface BoardPost {
+  seq: number;
+  postId: string;
+  timestampMs: number;
+  author: string;
+  trustTier: TrustTier;
+  kind: BoardPostKind;
+  body: string;
+  mentions: string[];
+  causalHop: number;
+  triggerTurnId?: string;
+  attachments?: DataAttachment[];
+}
+
+export interface ApprovalCard {
+  cardId: string;
+  swarmId: string;
+  key: string;
+  memberName: string;
+  turnId?: string;
+  title: string;
+  text: string;
+  options: string[];
+  status: "open" | "answered" | "cancelled";
+  kind?: "agent_ask" | "circuit_breaker" | "stall_escalation";
+  selectedOption?: string;
+  answeredBy?: string;
+  createdAtMs: number;
+  answeredAtMs?: number;
+}
+
+export interface TurnRecord {
+  turnId: string;
+  swarmId: string;
+  memberName: string;
+  profile: string;
+  model?: string;
+  triggerPostSeqs: number[];
+  boardCursorStart: number;
+  boardCursorEnd: number;
+  causalHop: number;
+  status: "claimed" | "completed" | "failed";
+  startedAtMs: number;
+  finishedAtMs?: number;
+  turnTokenHash: string;
+  summary?: string;
+  error?: string;
+  handoffMode: HandoffMode;
+  usage?: TokenUsage;
+}
+
+export interface SwarmLimits {
+  maxCausalHops: number;
+  maxPairPingPong: number;
+  maxTotalTurns: number;
+  stallGraceMs: number;
+}
+
+export const DEFAULT_SWARM_LIMITS: SwarmLimits = {
+  maxCausalHops: 8,
+  maxPairPingPong: 3,
+  maxTotalTurns: 60,
+  stallGraceMs: 3000,
+};
+
+export interface SwarmState {
+  swarmId: string;
+  title: string;
+  goal: string;
+  rootWorkspace: string;
+  status: SwarmStatus;
+  pauseReason?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  limits: SwarmLimits;
+  members: Record<string, MemberState>;
+  board: BoardPost[];
+  cards: Record<string, ApprovalCard>;
+  turns: Record<string, TurnRecord>;
+  lastActivityAtMs: number;
+  stallNotifiedAtSeq: number | null;
+  consecutiveStallNotifications: number;
+}
+
+export interface StoreState {
+  swarms: Record<string, SwarmState>;
+  lastSeq: number;
+}
+
+export function createInitialStoreState(): StoreState {
+  return {
+    swarms: {},
+    lastSeq: 0,
+  };
+}
+
+export interface LedgerEventBase {
+  seq: number;
+  eventId: string;
+  idempotencyKey?: string;
+  timestampMs: number;
+  swarmId: string;
+}
+
+export type LedgerEvent =
+  | (LedgerEventBase & {
+      type: "SwarmCreated";
+      payload: {
+        title: string;
+        goal: string;
+        rootWorkspace: string;
+        coordinatorProfile: string;
+        coordinatorModel?: string;
+        limits: SwarmLimits;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "TitleUpdated";
+      payload: {
+        actor: string;
+        title: string;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "MemberAdded";
+      payload: {
+        actor: string;
+        member: MemberState;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "MemberModelSwitched";
+      payload: {
+        actor: string;
+        memberName: string;
+        profile: string;
+        model?: string;
+        reason?: string;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "MemberKilled";
+      payload: {
+        actor: string;
+        memberName: string;
+        reason?: string;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "BoardPosted";
+      payload: {
+        post: BoardPost;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "TurnClaimed";
+      payload: {
+        turn: TurnRecord;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "TurnCompleted";
+      payload: {
+        turnId: string;
+        memberName: string;
+        sessionRef?: SessionRef | null;
+        summary?: string;
+        usage?: TokenUsage;
+        nextState: "waiting" | "blocked_on_human";
+      };
+    })
+  | (LedgerEventBase & {
+      type: "TurnFailed";
+      payload: {
+        turnId: string;
+        memberName: string;
+        error: string;
+        resetState: "waiting" | "stopped";
+        rewindCursor?: boolean;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "CardAsked";
+      payload: {
+        card: ApprovalCard;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "CardAnswered";
+      payload: {
+        cardId: string;
+        selectedOption: string;
+        answeredBy: string;
+        resumeSwarm?: boolean;
+        extraHops?: number;
+        extraTurns?: number;
+        completeSwarm?: boolean;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "CircuitBreakerTripped";
+      payload: {
+        reason: CircuitBreakerReason;
+        detail: string;
+        memberName: string;
+        cardId: string;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "StallNoticeInjected";
+      payload: {
+        atBoardSeq: number;
+        escalatedToHuman: boolean;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "SwarmCompleted";
+      payload: {
+        actor: string;
+        summary: string;
+      };
+    });
+
+export interface CommandMeta {
+  nowMs: number;
+  idSeed: string;
+  idempotencyKey?: string;
+}
+
+export interface AddMemberProvisionedSpec {
+  name: string;
+  workspaceMode: WorkspaceMode;
+  workspacePath: string;
+  branchName?: string;
+  taskSlice?: string;
+}
+
+export type KernelCommand =
+  | {
+      type: "CreateSwarm";
+      swarmId: string;
+      title: string;
+      goal: string;
+      rootWorkspace: string;
+      coordinatorProfile: string;
+      coordinatorModel?: string;
+      limits?: Partial<SwarmLimits>;
+      initialMessage?: string;
+    }
+  | {
+      type: "SetTitle";
+      swarmId: string;
+      actor: string;
+      title: string;
+    }
+  | {
+      type: "AddMembers";
+      swarmId: string;
+      actor: string;
+      actorTurnId?: string;
+      baseName: string;
+      profile: string;
+      model?: string;
+      brief: string;
+      workspaceMode: WorkspaceMode;
+      forkFrom?: string;
+      n?: number;
+      tasks?: string[];
+      provisioned?: AddMemberProvisionedSpec[];
+    }
+  | {
+      type: "SwitchModel";
+      swarmId: string;
+      actor: string;
+      targetName: string;
+      profile: string;
+      model?: string;
+      reason?: string;
+    }
+  | {
+      type: "KillMember";
+      swarmId: string;
+      actor: string;
+      targetName: string;
+      reason?: string;
+    }
+  | {
+      type: "PostMessage";
+      swarmId: string;
+      actor: string;
+      actorTurnId?: string;
+      body: string;
+      kind?: BoardPostKind;
+      attachments?: DataAttachment[];
+      explicitMentions?: string[];
+    }
+  | {
+      type: "InjectExternalEvent";
+      swarmId: string;
+      source: string;
+      summary: string;
+      targetMember?: string;
+      attachments: DataAttachment[];
+    }
+  | {
+      type: "AskHumanCard";
+      swarmId: string;
+      actor: string;
+      actorTurnId?: string;
+      key: string;
+      title: string;
+      text: string;
+      options: string[];
+    }
+  | {
+      type: "AnswerHumanCard";
+      swarmId: string;
+      cardId: string;
+      selectedOption: string;
+      answeredBy: string;
+      comment?: string;
+    }
+  | {
+      type: "ClaimNextTurn";
+      swarmId: string;
+      memberName?: string;
+      turnTokenHash: string;
+      sameProfileForkSupported?: boolean;
+    }
+  | {
+      type: "CompleteTurn";
+      swarmId: string;
+      turnId: string;
+      memberName: string;
+      sessionRef?: SessionRef | null;
+      summary?: string;
+      usage?: TokenUsage;
+    }
+  | {
+      type: "FailTurn";
+      swarmId: string;
+      turnId: string;
+      memberName: string;
+      error: string;
+      resetState?: "waiting" | "stopped";
+      rewindCursor?: boolean;
+    }
+  | {
+      type: "CheckQuiescenceStall";
+      swarmId: string;
+    }
+  | {
+      type: "CompleteSwarm";
+      swarmId: string;
+      actor: string;
+      summary: string;
+    };
+
+export class KernelDecisionError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "KernelDecisionError";
+    this.code = code;
+  }
+}

@@ -1,0 +1,5 @@
+node_modules/
+.swarmloop/
+*.log
+.DS_Store
+tmp/
