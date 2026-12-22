@@ -9,12 +9,15 @@ This guide is designed so any coding agent (**Pi**, **OpenClaw**, **DeepSeek Har
 ## 2. Verify Installation & Run Self-Tests
 From the repository root:
 ```bash
-node --test tests/*.test.ts
-node bin/swarmloop.ts demo
+npm test
+npm run sim:stress
+npm run demo
 ```
-Both commands must exit `0` with zero failures (23/23 tests including `tests/boundary.test.ts`).
+- `npm test` (`node --test tests/*.test.ts`) must exit `0` with **55/55 tests passing across 8 suites** (including `tests/boundary.test.ts`, P0–P3 hardening, OS sandboxing, SSE streaming, crash-safe ledger truncation, and snapshot compaction).
+- `npm run sim:stress` runs **50,000 randomized fault-injection steps** across 5 seeds with `determinismVerified: true` and `0` invariant violations.
+- `npm run demo` (`node bin/swarmloop.ts demo`) runs the offline multi-agent worktree + approval-card + merge + `why` walkthrough.
 
-To run the live multi-CLI verification against real installed agent binaries (`codex`, `openclaw`, `dsh`, `pi`):
+To run the live multi-CLI verification against real installed agent binaries (`codex`, `openclaw`, `dsh`, `pi`) under the hardened kernel/supervisor/sandbox/Stop-Hooks stack:
 ```bash
 npm run test:live
 # or: node scripts/verify-live-swarm.ts
@@ -77,11 +80,33 @@ Add an entry to `~/.swarmloop/profiles.json` using `"driver": "command"`:
 ```
 The agent only needs to print plain text (with `@member`, `@group`, or `@#channel` mentions) or append a trailing ```` ```swarmloop { ... } ``` ```` JSON receipt block.
 
-## 4. Key CLI Commands
-- `swarmloop up [--port 7788]` — start kernel HTTP API, Supervisor, and Web Dashboard
-- `swarmloop init --title "..." --goal "..." --workspace <repo> --coordinator <profile>`
-- `swarmloop add --swarm <id> --name <name> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--channel <ch>] [--tasks ...]`
+## 4. Production Hardening & Distributed Deployment (P0–P3)
+- **OS Write-Path Sandboxing (`--sandbox auto|strict|off`)**:
+  - Defaults to `auto` (enforces macOS Seatbelt `sandbox-exec` or Linux `bwrap` when available; use `strict` to fail closed if unavailable, or `off` to disable).
+  - Supports both standard `.git/refs` and Git `reftable` repositories. When Swarmloop's outer OS sandbox is active, `dsh` and `codex` automatically disable their redundant inner sandboxes to avoid nested `sandbox_apply` failures while preserving kernel-enforced isolation.
+- **Distributed Kernel + Pull-Worker Topology**:
+  - Run a kernel-only host with built-in lease/stall watchdog:
+    ```bash
+    swarmloop up --port 7788 --no-supervisor --watchdog-ms 1000 --snapshot-interval 100
+    ```
+  - Connect one or more standalone HTTP pull-workers (zero `EventSourcedStore` coupling):
+    ```bash
+    swarmloop worker --api http://127.0.0.1:7788 --sandbox auto --concurrency 4 --lease-ms 60000 --heartbeat-ms 20000 --poll-ms 250
+    ```
+- **Deterministic Stop-Hooks & Context Hygiene**:
+  - `add --owns "src/api/**"` enforces file-ownership globs (including `git mv` and untracked files); dirty `share`/`branch` worktrees (`DIRTY_WORKTREE`) and mid-turn unread `@mention`s (`NEW_MENTIONS_ARRIVED`) gate premature `[done]` / `complete` calls automatically.
+  - `init --max-session-tokens <N>` enables automatic session compaction rotation (`MemberSessionRotated`) with a Checkpoint Handoff Packet.
+- **Crash-Safe Event Store & Live Streaming**:
+  - `EventSourcedStore` atomically writes `snapshot.json` every `--snapshot-interval` events (`0` disables), fast-boots from snapshot + tail replay, falls back to full ledger replay if `snapshot.json` is corrupt/inconsistent, and safely `ftruncateSync`s power-loss truncated partial trailing lines at EOF of `ledger.jsonl` (while still throwing on mid-file corruption).
+  - Ephemeral turn progress streams over `POST /v1/jobs/:id/stream`, `GET /v1/swarms/:id/streams`, and SSE `/v1/events/stream` (`event: turn_stream`) without writing to `ledger.jsonl`.
+
+## 5. Key CLI Commands
+- `swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]` — start kernel HTTP API, Web Dashboard, optional in-process Supervisor, and optional host watchdog
+- `swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]` — run standalone HTTP pull-worker
+- `swarmloop init --title "..." --goal "..." --workspace <repo> --coordinator <profile> [--max-session-tokens <N>] [--verify-command "<cmd>"]`
+- `swarmloop add --swarm <id> --name <name> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--channel <ch>] [--owns "<glob>"] [--tasks ...]`
 - `swarmloop post --swarm <id> [--channel main] "Message with @member, @group, or @#channel"`
 - `swarmloop wait --swarm <id> [--since 0] [--as <member>] [--all] [--timeout 30000]` — zero-cost reactive long-poll
-- `swarmloop kill --swarm <id> --name <member|group> [--merge | --discard]`
+- `swarmloop model --swarm <id> --name <member|group|all> --profile <newProfile> [--model <m>] [--reason "..."]`
+- `swarmloop kill --swarm <id> --name <member|group> [--merge | --discard] [--verify-command "<cmd>"]`
 - `swarmloop why <swarmId> [turnId]` — event-sourced causal trace

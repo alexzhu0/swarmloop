@@ -11,6 +11,7 @@ import type {
   WorkspaceMode,
 } from "../../kernel/types.ts";
 import {
+  detectSandboxBackend,
   parseSandboxMode,
   SandboxUnavailableError,
   wrapCommandWithSandbox,
@@ -162,6 +163,16 @@ export function resolveTurnSandboxConfig(input: AgentTurnInput): SandboxLaunchCo
     stateDir: input.stateDir,
     branchName: input.branchName,
   };
+}
+
+export function willApplyOsSandbox(sandbox?: SandboxLaunchConfig): boolean {
+  if (!sandbox || sandbox.mode === "off") return false;
+  const detected = detectSandboxBackend({
+    platform: sandbox.platform,
+    pathEnv: sandbox.pathEnv,
+    binaryOverride: sandbox.binaryOverride,
+  });
+  return detected.backend !== "none" && Boolean(detected.binaryPath);
 }
 
 export function createRawStreamForwarder(

@@ -3,6 +3,7 @@ import {
   formatSpawnFailure,
   resolveTurnSandboxConfig,
   spawnProcess,
+  willApplyOsSandbox,
   type AgentAdapter,
   type AgentStreamChunk,
   type AgentTurnInput,
@@ -14,18 +15,27 @@ export interface CodexInvocation {
   args: string[];
 }
 
-export function buildCodexInvocation(input: AgentTurnInput): CodexInvocation {
+export function buildCodexInvocation(
+  input: AgentTurnInput,
+  options?: { outerSandboxActive?: boolean },
+): CodexInvocation {
   const program = input.profile.program ?? "codex";
   const model = input.model ?? input.profile.model;
+  // When Swarmloop's outer OS sandbox (Seatbelt/bwrap) already isolates the process tree,
+  // bypass Codex's redundant inner sandbox so macOS does not reject nested sandbox_apply().
+  const outerSandboxActive =
+    options?.outerSandboxActive ?? willApplyOsSandbox(resolveTurnSandboxConfig(input));
 
   if (input.sessionRef?.sessionId) {
     const args = ["exec", "resume", "--json"];
+    if (outerSandboxActive) args.push("--dangerously-bypass-approvals-and-sandbox");
     if (model) args.push("-m", model);
     args.push(input.sessionRef.sessionId, input.prompt);
     return { program, args };
   }
 
   const args = ["exec", "--json"];
+  if (outerSandboxActive) args.push("--dangerously-bypass-approvals-and-sandbox");
   if (model) args.push("-m", model);
   args.push(input.prompt);
   return { program, args };
@@ -131,7 +141,10 @@ export const codexAdapter: AgentAdapter = {
   driver: "codex",
   supportsSameProfileFork: false,
   async runTurn(input: AgentTurnInput): Promise<AgentTurnOutput> {
-    const invocation = buildCodexInvocation(input);
+    const sandbox = resolveTurnSandboxConfig(input);
+    const invocation = buildCodexInvocation(input, {
+      outerSandboxActive: willApplyOsSandbox(sandbox),
+    });
     let lineBuf = "";
 
     const res = await spawnProcess({
@@ -139,7 +152,7 @@ export const codexAdapter: AgentAdapter = {
       args: invocation.args,
       cwd: input.cwd,
       env: buildTurnEnv(input),
-      sandbox: resolveTurnSandboxConfig(input),
+      sandbox,
       timeoutMs: typeof input.profile.config?.timeoutMs === "number" ? input.profile.config.timeoutMs : 600_000,
       inactivityTimeoutMs:
         typeof input.profile.config?.inactivityTimeoutMs === "number"

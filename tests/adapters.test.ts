@@ -261,6 +261,14 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       assert.ok(fullInv.args.includes("--add-dir"));
       assert.ok(fullInv.args.includes("/tmp/shared-git"));
 
+      // When Swarmloop's outer OS sandbox is active, dsh avoids nested Seatbelt/bwrap failure
+      const sandboxedDsh = buildDshInvocation(
+        { ...base, profile: DEFAULT_PROFILES.dsh },
+        { pathEnv: "", fallbackPaths: [fakeToolsDsh], outerSandboxActive: true },
+      );
+      assert.equal(sandboxedDsh.permissionMode, "danger-full-access");
+      assert.ok(sandboxedDsh.args.includes("danger-full-access"));
+
       // Parse happy-path JSONL with multiple step_end usage lines
       const okOut = parseDshJsonlOutput(
         [
@@ -370,6 +378,25 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
     base.sessionRef = { profile: "codex", sessionId: "thr-42" };
     const cxInv = buildCodexInvocation(base);
     assert.deepEqual(cxInv.args.slice(0, 4), ["exec", "resume", "--json", "thr-42"]);
+
+    // When outer OS sandbox is active, Codex bypasses its redundant inner sandbox (both Turn 1 & resume)
+    const cxSandboxedResume = buildCodexInvocation(base, { outerSandboxActive: true });
+    assert.deepEqual(cxSandboxedResume.args.slice(0, 5), [
+      "exec",
+      "resume",
+      "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "thr-42",
+    ]);
+    const cxSandboxedT1 = buildCodexInvocation(
+      { ...base, sessionRef: null },
+      { outerSandboxActive: true },
+    );
+    assert.deepEqual(cxSandboxedT1.args.slice(0, 3), [
+      "exec",
+      "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
+    ]);
 
     const cxOut = parseCodexJsonlOutput(
       [

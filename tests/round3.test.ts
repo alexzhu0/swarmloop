@@ -1673,4 +1673,237 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("truncates power-loss partial trailing lines at EOF of ledger.jsonl cleanly while still throwing on mid-file corruption", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-ledger-crash-"));
+    try {
+      // 1. Full-replay boot: multi-byte UTF-8 events + truncated partial JSON & broken UTF-8 at EOF
+      const dir1 = path.join(tmpRoot, "case-full");
+      fs.mkdirSync(dir1, { recursive: true });
+      const s1 = new EventSourcedStore(dir1, { snapshotIntervalEvents: 0 });
+      s1.dispatch(
+        {
+          type: "CreateSwarm",
+          swarmId: "s-crash",
+          title: "崩溃恢复 🚀",
+          goal: "验证断电尾部截断恢复",
+          rootWorkspace: "/tmp/repo",
+          coordinatorProfile: "prof-a",
+        },
+        { nowMs: 1000, idempotencyKey: "k-create" },
+      );
+      s1.dispatch(
+        { type: "PostMessage", swarmId: "s-crash", actor: "human", body: "多字节消息 ✅" },
+        { nowMs: 1001, idempotencyKey: "k-m1" },
+      );
+      const validSize1 = fs.statSync(s1.ledgerPath).size;
+      assert.equal(s1.getState().lastSeq, 3);
+
+      // Simulate power loss mid-append (partial JSON + half of a 4-byte emoji, no trailing '\n')
+      const partialTail = Buffer.concat([
+        Buffer.from('{"seq":4,"eventId":"ev-4","type":"BoardPosted","payload":{"body":"截断', "utf8"),
+        Buffer.from("🔥", "utf8").subarray(0, 2),
+      ]);
+      fs.appendFileSync(s1.ledgerPath, partialTail);
+      assert.equal(fs.statSync(s1.ledgerPath).size, validSize1 + partialTail.length);
+
+      const s1Recovered = new EventSourcedStore(dir1, { snapshotIntervalEvents: 0 });
+      assert.equal(s1Recovered.getState().lastSeq, 3);
+      assert.equal(s1Recovered.getEvents().length, 3);
+      assert.equal(s1Recovered.getLoadStats().replayedLedgerEvents, 3);
+      assert.equal(s1Recovered.getLoadStats().truncatedTrailingBytes, partialTail.length);
+      assert.equal(
+        fs.statSync(s1Recovered.ledgerPath).size,
+        validSize1,
+        "ledger.jsonl must be ftruncated back to the exact byte offset after the last valid newline",
+      );
+
+      // Subsequent dispatch must append cleanly on a new line and survive another reboot
+      s1Recovered.dispatch(
+        { type: "PostMessage", swarmId: "s-crash", actor: "human", body: "after recovery" },
+        { nowMs: 1002 },
+      );
+      const s1Reboot = new EventSourcedStore(dir1, { snapshotIntervalEvents: 0 });
+      assert.equal(s1Reboot.getState().lastSeq, 4);
+      assert.equal(s1Reboot.getLoadStats().truncatedTrailingBytes, undefined);
+      assert.ok(s1Reboot.getState().swarms["s-crash"].board.some((p) => p.body === "after recovery"));
+
+      // 2. Snapshot + tail replay boot with trailing partial line at EOF
+      const dir2 = path.join(tmpRoot, "case-snap");
+      fs.mkdirSync(dir2, { recursive: true });
+      const s2 = new EventSourcedStore(dir2, { snapshotIntervalEvents: 4 });
+      s2.dispatch(
+        {
+          type: "CreateSwarm",
+          swarmId: "s-snap-crash",
+          title: "Snap Crash",
+          goal: "Recover tail after snapshot",
+          rootWorkspace: "/tmp/repo",
+          coordinatorProfile: "prof-a",
+        },
+        { nowMs: 2000 },
+      );
+      s2.dispatch({ type: "PostMessage", swarmId: "s-snap-crash", actor: "human", body: "m1" }, { nowMs: 2001 });
+      s2.dispatch({ type: "PostMessage", swarmId: "s-snap-crash", actor: "human", body: "m2" }, { nowMs: 2002 });
+      assert.equal(fs.existsSync(s2.snapshotPath), true);
+      assert.equal(s2.getState().lastSeq, 4);
+      // Tail event 5 (committed)
+      s2.dispatch({ type: "PostMessage", swarmId: "s-snap-crash", actor: "human", body: "tail-5" }, { nowMs: 2003 });
+      const validSize2 = fs.statSync(s2.ledgerPath).size;
+      const partialSnapTail = '{"seq":6,"eventId":"ev-6","type":"BoardPo';
+      fs.appendFileSync(s2.ledgerPath, partialSnapTail, "utf8");
+
+      const s2Recovered = new EventSourcedStore(dir2, { snapshotIntervalEvents: 100 });
+      assert.deepEqual(s2Recovered.getLoadStats(), {
+        loadedFromSnapshot: true,
+        snapshotSeq: 4,
+        replayedLedgerEvents: 1,
+        truncatedTrailingBytes: Buffer.byteLength(partialSnapTail, "utf8"),
+      });
+      assert.equal(s2Recovered.getState().lastSeq, 5);
+      assert.equal(fs.statSync(s2Recovered.ledgerPath).size, validSize2);
+      s2Recovered.dispatch({ type: "PostMessage", swarmId: "s-snap-crash", actor: "human", body: "tail-6" }, { nowMs: 2004 });
+      const s2Reboot = new EventSourcedStore(dir2, { snapshotIntervalEvents: 100 });
+      assert.equal(s2Reboot.getState().lastSeq, 6);
+      assert.equal(s2Reboot.getLoadStats().truncatedTrailingBytes, undefined);
+
+      // 3. Edge cases: (a) NUL-filled crash tail, (b) missing final '\n' byte only, (c) crash on very first line (0 valid lines)
+      const dir3 = path.join(tmpRoot, "case-edges");
+      fs.mkdirSync(dir3, { recursive: true });
+      const s3 = new EventSourcedStore(dir3, { snapshotIntervalEvents: 0 });
+      s3.dispatch(
+        {
+          type: "CreateSwarm",
+          swarmId: "s-edge",
+          title: "Edges",
+          goal: "Test NUL and 1-byte missing newline",
+          rootWorkspace: "/tmp/repo",
+          coordinatorProfile: "prof-a",
+        },
+        { nowMs: 3000 },
+      );
+      const sizeBefore3 = fs.statSync(s3.ledgerPath).size;
+      // (a) NUL bytes at EOF
+      fs.appendFileSync(s3.ledgerPath, Buffer.alloc(16, 0));
+      const s3Nul = new EventSourcedStore(dir3, { snapshotIntervalEvents: 0 });
+      assert.equal(s3Nul.getState().lastSeq, 2);
+      assert.equal(s3Nul.getLoadStats().truncatedTrailingBytes, 16);
+      assert.equal(fs.statSync(s3Nul.ledgerPath).size, sizeBefore3);
+
+      // (b) Missing ONLY the final '\n' byte of event 3 -> truncated back to event 2 so next append never glues JSON lines
+      s3Nul.dispatch({ type: "PostMessage", swarmId: "s-edge", actor: "human", body: "ev3" }, { nowMs: 3001 });
+      const sizeWith3 = fs.statSync(s3Nul.ledgerPath).size;
+      fs.truncateSync(s3Nul.ledgerPath, sizeWith3 - 1);
+      const s3NoNl = new EventSourcedStore(dir3, { snapshotIntervalEvents: 0 });
+      assert.equal(s3NoNl.getState().lastSeq, 2);
+      assert.equal(fs.statSync(s3NoNl.ledgerPath).size, sizeBefore3);
+      s3NoNl.dispatch({ type: "PostMessage", swarmId: "s-edge", actor: "human", body: "ev3-clean" }, { nowMs: 3002 });
+      const s3NoNlReboot = new EventSourcedStore(dir3, { snapshotIntervalEvents: 0 });
+      assert.equal(s3NoNlReboot.getState().lastSeq, 3);
+
+      // (c) Crash on the very first line (no '\n' in file at all) -> truncates to 0 bytes cleanly
+      const dirFirst = path.join(tmpRoot, "case-first-line");
+      fs.mkdirSync(dirFirst, { recursive: true });
+      const firstLineGarbage = '{"seq":1,"eventId":"ev-1","type":"SwarmCr';
+      fs.writeFileSync(path.join(dirFirst, "ledger.jsonl"), firstLineGarbage, "utf8");
+      const sFirst = new EventSourcedStore(dirFirst, { snapshotIntervalEvents: 0 });
+      assert.equal(sFirst.getState().lastSeq, 0);
+      assert.equal(sFirst.getLoadStats().replayedLedgerEvents, 0);
+      assert.equal(sFirst.getLoadStats().truncatedTrailingBytes, Buffer.byteLength(firstLineGarbage, "utf8"));
+      assert.equal(fs.statSync(sFirst.ledgerPath).size, 0);
+      sFirst.dispatch(
+        {
+          type: "CreateSwarm",
+          swarmId: "s-fresh",
+          title: "Fresh",
+          goal: "Boot after empty truncation",
+          rootWorkspace: "/tmp/repo",
+          coordinatorProfile: "prof-a",
+        },
+        { nowMs: 3100 },
+      );
+      assert.equal(sFirst.getState().lastSeq, 2);
+
+      // 4. Mid-file & terminated corruption MUST throw and MUST NOT silently truncate or mask corruption
+      const validLines = fs
+        .readFileSync(s1.ledgerPath, "utf8")
+        .split("\n")
+        .filter((l) => l.trim().length > 0);
+      assert.ok(validLines.length >= 3);
+
+      // (a) Mid-file JSON syntax corruption between valid lines
+      const dirMid = path.join(tmpRoot, "case-mid-corrupt");
+      fs.mkdirSync(dirMid, { recursive: true });
+      const midCorruptContent = `${validLines[0]}\n{"seq":2,"corrupt_json\n${validLines[2]}\n`;
+      fs.writeFileSync(path.join(dirMid, "ledger.jsonl"), midCorruptContent, "utf8");
+      assert.throws(
+        () => new EventSourcedStore(dirMid, { snapshotIntervalEvents: 0 }),
+        /Corrupted ledger\.jsonl at line 2/,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dirMid, "ledger.jsonl"), "utf8"),
+        midCorruptContent,
+        "mid-file corruption must not mutate ledger.jsonl",
+      );
+
+      // (b) Terminated corrupt line at end (has '\n', not a partial write) -> must throw
+      const dirTermCorrupt = path.join(tmpRoot, "case-term-corrupt");
+      fs.mkdirSync(dirTermCorrupt, { recursive: true });
+      const termCorruptContent = `${validLines[0]}\n{"seq":2,"corrupt_with_newline\n`;
+      fs.writeFileSync(path.join(dirTermCorrupt, "ledger.jsonl"), termCorruptContent, "utf8");
+      assert.throws(
+        () => new EventSourcedStore(dirTermCorrupt, { snapshotIntervalEvents: 0 }),
+        /Corrupted ledger\.jsonl at line 2/,
+      );
+      assert.equal(fs.readFileSync(path.join(dirTermCorrupt, "ledger.jsonl"), "utf8"), termCorruptContent);
+
+      // (c) Valid JSON that is not a valid LedgerEvent mid-file -> must throw
+      const dirBadShape = path.join(tmpRoot, "case-bad-shape");
+      fs.mkdirSync(dirBadShape, { recursive: true });
+      fs.writeFileSync(
+        path.join(dirBadShape, "ledger.jsonl"),
+        `${validLines[0]}\n{"not":"an_event"}\n${validLines[2]}\n`,
+        "utf8",
+      );
+      assert.throws(
+        () => new EventSourcedStore(dirBadShape, { snapshotIntervalEvents: 0 }),
+        /Corrupted ledger\.jsonl at line 2: invalid LedgerEvent structure/,
+      );
+
+      // (d) Mid-file corruption combined with a trailing partial line -> must throw WITHOUT mutating the file
+      const dirMidPlusPartial = path.join(tmpRoot, "case-mid-plus-partial");
+      fs.mkdirSync(dirMidPlusPartial, { recursive: true });
+      const midPlusPartialContent = `${validLines[0]}\n{"seq":2,"corrupt\n{"seq":3,"partial_eof`;
+      fs.writeFileSync(path.join(dirMidPlusPartial, "ledger.jsonl"), midPlusPartialContent, "utf8");
+      assert.throws(
+        () => new EventSourcedStore(dirMidPlusPartial, { snapshotIntervalEvents: 0 }),
+        /Corrupted ledger\.jsonl at line 2/,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dirMidPlusPartial, "ledger.jsonl"), "utf8"),
+        midPlusPartialContent,
+        "must not ftruncate ledger.jsonl when an earlier complete line is corrupt",
+      );
+
+      // (e) Mid-tail corruption after snapshot.json -> must throw
+      const dirSnapTailCorrupt = path.join(tmpRoot, "case-snap-tail-corrupt");
+      fs.mkdirSync(dirSnapTailCorrupt, { recursive: true });
+      fs.copyFileSync(s2.snapshotPath, path.join(dirSnapTailCorrupt, "snapshot.json"));
+      const s2Lines = fs
+        .readFileSync(s2.ledgerPath, "utf8")
+        .split("\n")
+        .filter((l) => l.trim().length > 0);
+      fs.writeFileSync(
+        path.join(dirSnapTailCorrupt, "ledger.jsonl"),
+        `${s2Lines.slice(0, 4).join("\n")}\n{"seq":5,"broken_tail\n${s2Lines[4]}\n`,
+        "utf8",
+      );
+      assert.throws(
+        () => new EventSourcedStore(dirSnapTailCorrupt, { snapshotIntervalEvents: 100 }),
+        /Corrupted ledger\.jsonl at line 5/,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

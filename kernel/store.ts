@@ -32,10 +32,46 @@ export interface StoreLoadStats {
   snapshotSeq: number;
   replayedLedgerEvents: number;
   fallbackReason?: string;
+  truncatedTrailingBytes?: number;
+}
+
+interface LedgerBootRead {
+  rawComplete: string;
+  truncateToBytes: number | null;
+  truncatedTrailingBytes: number;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidLedgerEventShape(value: unknown): value is LedgerEvent {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.seq === "number" &&
+    Number.isInteger(value.seq) &&
+    value.seq >= 1 &&
+    typeof value.eventId === "string" &&
+    typeof value.timestampMs === "number" &&
+    Number.isFinite(value.timestampMs) &&
+    typeof value.swarmId === "string" &&
+    typeof value.type === "string" &&
+    isPlainObject(value.payload)
+  );
+}
+
+function parseLedgerEventLine(trimmed: string, lineNumber: number): LedgerEvent {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Corrupted ledger.jsonl at line ${lineNumber}: ${msg}`);
+  }
+  if (!isValidLedgerEventShape(parsed)) {
+    throw new Error(`Corrupted ledger.jsonl at line ${lineNumber}: invalid LedgerEvent structure`);
+  }
+  return parsed;
 }
 
 function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } | { ok: false; reason: string } {
@@ -158,7 +194,45 @@ export class EventSourcedStore {
     this.loadFromDisk();
   }
 
-  private replayFullLedger(fallbackReason?: string): void {
+  private readLedgerForBoot(): LedgerBootRead {
+    if (!fs.existsSync(this.ledgerPath)) {
+      return { rawComplete: "", truncateToBytes: null, truncatedTrailingBytes: 0 };
+    }
+    const buf = fs.readFileSync(this.ledgerPath);
+    if (buf.length === 0) {
+      return { rawComplete: "", truncateToBytes: null, truncatedTrailingBytes: 0 };
+    }
+
+    // Every committed appendEventsSync write terminates with '\n' (0x0a).
+    // Bytes after the last '\n' indicate a power-loss/crash-truncated partial trailing write.
+    if (buf[buf.length - 1] !== 0x0a) {
+      const lastNl = buf.lastIndexOf(0x0a);
+      const validPrefixEnd = lastNl === -1 ? 0 : lastNl + 1;
+      return {
+        rawComplete: buf.subarray(0, validPrefixEnd).toString("utf8"),
+        truncateToBytes: validPrefixEnd,
+        truncatedTrailingBytes: buf.length - validPrefixEnd,
+      };
+    }
+
+    return {
+      rawComplete: buf.toString("utf8"),
+      truncateToBytes: null,
+      truncatedTrailingBytes: 0,
+    };
+  }
+
+  private truncateLedgerSync(byteLength: number): void {
+    const fd = fs.openSync(this.ledgerPath, "r+");
+    try {
+      fs.ftruncateSync(fd, byteLength);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private replayFullLedger(fallbackReason?: string, preRead?: LedgerBootRead): void {
     this.state = createInitialStoreState();
     this.events = [];
     this.eventsHydratedFromStart = true;
@@ -167,13 +241,13 @@ export class EventSourcedStore {
     this.eventsSinceSnapshot = 0;
 
     let replayed = 0;
-    if (fs.existsSync(this.ledgerPath)) {
-      const raw = fs.readFileSync(this.ledgerPath, "utf8");
-      const lines = raw.split(/\r?\n/);
-      for (const line of lines) {
-        const trimmed = line.trim();
+    const ledger = preRead ?? this.readLedgerForBoot();
+    if (ledger.rawComplete.length > 0) {
+      const lines = ledger.rawComplete.split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx++) {
+        const trimmed = lines[idx].trim();
         if (!trimmed) continue;
-        const event = JSON.parse(trimmed) as LedgerEvent;
+        const event = parseLedgerEventLine(trimmed, idx + 1);
         this.events.push(event);
         if (event.idempotencyKey) {
           this.idempotencyIndex.add(event.idempotencyKey);
@@ -183,18 +257,27 @@ export class EventSourcedStore {
       }
     }
 
+    if (ledger.truncateToBytes !== null) {
+      this.truncateLedgerSync(ledger.truncateToBytes);
+    }
+
     this.eventsSinceSnapshot = replayed;
     this.loadStats = {
       loadedFromSnapshot: false,
       snapshotSeq: 0,
       replayedLedgerEvents: replayed,
       ...(fallbackReason ? { fallbackReason } : {}),
+      ...(ledger.truncatedTrailingBytes > 0
+        ? { truncatedTrailingBytes: ledger.truncatedTrailingBytes }
+        : {}),
     };
   }
 
   private loadFromDisk(): void {
+    const ledger = this.readLedgerForBoot();
+
     if (!fs.existsSync(this.snapshotPath)) {
-      this.replayFullLedger();
+      this.replayFullLedger(undefined, ledger);
       return;
     }
 
@@ -204,13 +287,13 @@ export class EventSourcedStore {
       const parsed = JSON.parse(rawSnap) as unknown;
       const validated = validateSnapshot(parsed);
       if (!validated.ok) {
-        this.replayFullLedger(`invalid snapshot.json: ${validated.reason}`);
+        this.replayFullLedger(`invalid snapshot.json: ${validated.reason}`, ledger);
         return;
       }
       snapshot = validated.snapshot;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.replayFullLedger(`failed to read/parse snapshot.json: ${msg}`);
+      this.replayFullLedger(`failed to read/parse snapshot.json: ${msg}`, ledger);
       return;
     }
 
@@ -225,11 +308,10 @@ export class EventSourcedStore {
     let maxLedgerSeq = 0;
     let sawAnyLedgerLine = false;
 
-    if (fs.existsSync(this.ledgerPath)) {
-      const raw = fs.readFileSync(this.ledgerPath, "utf8");
-      const lines = raw.split(/\r?\n/);
-      for (const line of lines) {
-        const trimmed = line.trim();
+    if (ledger.rawComplete.length > 0) {
+      const lines = ledger.rawComplete.split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx++) {
+        const trimmed = lines[idx].trim();
         if (!trimmed) continue;
         sawAnyLedgerLine = true;
 
@@ -244,7 +326,7 @@ export class EventSourcedStore {
           }
         }
 
-        const event = JSON.parse(trimmed) as LedgerEvent;
+        const event = parseLedgerEventLine(trimmed, idx + 1);
         if (event.seq > maxLedgerSeq) {
           maxLedgerSeq = event.seq;
         }
@@ -254,6 +336,7 @@ export class EventSourcedStore {
         if (event.seq !== this.state.lastSeq + 1) {
           this.replayFullLedger(
             `snapshotSeq ${snapshot.snapshotSeq} inconsistent with tail event seq ${event.seq} (expected ${this.state.lastSeq + 1})`,
+            ledger,
           );
           return;
         }
@@ -265,7 +348,7 @@ export class EventSourcedStore {
           this.state = evolve(this.state, event);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.replayFullLedger(`tail evolve failed on seq ${event.seq} from snapshot: ${msg}`);
+          this.replayFullLedger(`tail evolve failed on seq ${event.seq} from snapshot: ${msg}`, ledger);
           return;
         }
         tailReplayed += 1;
@@ -275,8 +358,13 @@ export class EventSourcedStore {
     if (sawAnyLedgerLine && maxLedgerSeq < snapshot.snapshotSeq) {
       this.replayFullLedger(
         `snapshotSeq ${snapshot.snapshotSeq} exceeds ledger max seq ${maxLedgerSeq}`,
+        ledger,
       );
       return;
+    }
+
+    if (ledger.truncateToBytes !== null) {
+      this.truncateLedgerSync(ledger.truncateToBytes);
     }
 
     this.eventsSinceSnapshot = tailReplayed;
@@ -284,6 +372,9 @@ export class EventSourcedStore {
       loadedFromSnapshot: true,
       snapshotSeq: snapshot.snapshotSeq,
       replayedLedgerEvents: tailReplayed,
+      ...(ledger.truncatedTrailingBytes > 0
+        ? { truncatedTrailingBytes: ledger.truncatedTrailingBytes }
+        : {}),
     };
   }
 
@@ -299,10 +390,11 @@ export class EventSourcedStore {
     if (!this.eventsHydratedFromStart && fs.existsSync(this.ledgerPath)) {
       const fullEvents: LedgerEvent[] = [];
       const raw = fs.readFileSync(this.ledgerPath, "utf8");
-      for (const line of raw.split(/\r?\n/)) {
-        const trimmed = line.trim();
+      const lines = raw.split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx++) {
+        const trimmed = lines[idx].trim();
         if (!trimmed) continue;
-        fullEvents.push(JSON.parse(trimmed) as LedgerEvent);
+        fullEvents.push(parseLedgerEventLine(trimmed, idx + 1));
       }
       this.events = fullEvents;
       this.eventsHydratedFromStart = true;

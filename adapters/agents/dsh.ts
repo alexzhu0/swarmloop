@@ -6,6 +6,7 @@ import {
   resolveTurnSandboxConfig,
   spawnProcess,
   tailText,
+  willApplyOsSandbox,
   type AgentAdapter,
   type AgentStreamChunk,
   type AgentTurnInput,
@@ -36,10 +37,17 @@ export function resolveDshProgram(
 
 export function buildDshInvocation(
   input: AgentTurnInput,
-  options?: { pathEnv?: string; fallbackPaths?: string[] },
+  options?: { pathEnv?: string; fallbackPaths?: string[]; outerSandboxActive?: boolean },
 ): DshInvocation {
   const cfg = input.profile.config ?? {};
-  const permissionMode = mapDshAccessToPermissionMode(cfg.access);
+  // OS sandboxes (e.g. macOS Seatbelt / Linux bwrap) cannot be nested cleanly; when Swarmloop's
+  // outer OS write-path sandbox is actively wrapping dsh, disable dsh's inner sandbox so tools
+  // like `bash`/`git` do not fail with `sandbox_apply: Operation not permitted`.
+  const outerSandboxActive =
+    options?.outerSandboxActive ?? willApplyOsSandbox(resolveTurnSandboxConfig(input));
+  const permissionMode: DshPermissionMode = outerSandboxActive
+    ? "danger-full-access"
+    : mapDshAccessToPermissionMode(cfg.access);
   const approvalPolicy = cfg.approvalPolicy === "ask" ? "ask" : "never";
   const program = resolveDshProgram(input.profile.program, {
     pathEnv: options?.pathEnv ?? input.profile.env?.PATH,
@@ -308,7 +316,10 @@ export const dshAdapter: AgentAdapter = {
   driver: "dsh",
   supportsSameProfileFork: false,
   async runTurn(input: AgentTurnInput): Promise<AgentTurnOutput> {
-    const invocation = buildDshInvocation(input);
+    const sandbox = resolveTurnSandboxConfig(input);
+    const invocation = buildDshInvocation(input, {
+      outerSandboxActive: willApplyOsSandbox(sandbox),
+    });
     let lineBuf = "";
 
     const res = await spawnProcess({
@@ -316,7 +327,7 @@ export const dshAdapter: AgentAdapter = {
       args: invocation.args,
       cwd: input.cwd,
       env: buildTurnEnv(input),
-      sandbox: resolveTurnSandboxConfig(input),
+      sandbox,
       timeoutMs:
         typeof input.profile.config?.timeoutMs === "number"
           ? input.profile.config.timeoutMs
