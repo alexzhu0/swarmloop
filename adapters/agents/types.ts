@@ -162,6 +162,7 @@ export function resolveTurnSandboxConfig(input: AgentTurnInput): SandboxLaunchCo
     workspacePath: input.cwd,
     stateDir: input.stateDir,
     branchName: input.branchName,
+    ...(input.profile.config?.access === "read" ? { readOnly: true } : {}),
   };
 }
 

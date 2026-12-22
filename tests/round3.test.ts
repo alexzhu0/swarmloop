@@ -1902,6 +1902,157 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         () => new EventSourcedStore(dirSnapTailCorrupt, { snapshotIntervalEvents: 100 }),
         /Corrupted ledger\.jsonl at line 5/,
       );
+
+      // (f) Pre-snapshot mid-file corruption starting with valid {"seq":2, prefix + partial EOF -> MUST throw WITHOUT mutating ledger.jsonl
+      const dirPreSnapCorrupt = path.join(tmpRoot, "case-pre-snap-corrupt");
+      fs.mkdirSync(dirPreSnapCorrupt, { recursive: true });
+      fs.copyFileSync(s2.snapshotPath, path.join(dirPreSnapCorrupt, "snapshot.json"));
+      const preSnapCorruptContent = `${s2Lines[0]}\n{"seq":2,"corrupt_pre_snap\n${s2Lines[2]}\n${s2Lines[3]}\n{"seq":5,"partial_eof`;
+      fs.writeFileSync(path.join(dirPreSnapCorrupt, "ledger.jsonl"), preSnapCorruptContent, "utf8");
+      assert.throws(
+        () => new EventSourcedStore(dirPreSnapCorrupt, { snapshotIntervalEvents: 100 }),
+        /Corrupted ledger\.jsonl at line 2/,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dirPreSnapCorrupt, "ledger.jsonl"), "utf8"),
+        preSnapCorruptContent,
+        "pre-snapshot mid-file corruption must throw without mutating or truncating ledger.jsonl",
+      );
+
+      // (g) snapshot.json ahead of an existing ledger.jsonl truncated to only a partial first line (0 complete lines) -> falls back & truncates cleanly
+      const dirSnapEmptyTrunc = path.join(tmpRoot, "case-snap-empty-trunc");
+      fs.mkdirSync(dirSnapEmptyTrunc, { recursive: true });
+      fs.copyFileSync(s2.snapshotPath, path.join(dirSnapEmptyTrunc, "snapshot.json"));
+      const onlyPartialFirst = '{"seq":1,"eventId":"ev-1","partial';
+      fs.writeFileSync(path.join(dirSnapEmptyTrunc, "ledger.jsonl"), onlyPartialFirst, "utf8");
+      const sSnapEmpty = new EventSourcedStore(dirSnapEmptyTrunc, { snapshotIntervalEvents: 100 });
+      assert.equal(sSnapEmpty.getLoadStats().loadedFromSnapshot, false);
+      assert.match(sSnapEmpty.getLoadStats().fallbackReason ?? "", /exceeds ledger max seq 0/);
+      assert.equal(sSnapEmpty.getLoadStats().truncatedTrailingBytes, Buffer.byteLength(onlyPartialFirst, "utf8"));
+      assert.equal(sSnapEmpty.getState().lastSeq, 0);
+      assert.equal(fs.statSync(sSnapEmpty.ledgerPath).size, 0);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces read-only OS sandbox when profile access is 'read' even in share/branch workspace mode", async () => {
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-ro-sb-")));
+    const repoDir = path.join(tmpRoot, "repo");
+    const stateDir = path.join(tmpRoot, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    try {
+      const wt = provisionWorkspace({
+        mode: "share",
+        rootWorkspace: repoDir,
+        stateDir,
+        swarmId: "swm-ro",
+        memberName: "auditor",
+      });
+
+      const roSandbox = resolveTurnSandboxConfig({
+        swarmId: "swm-ro",
+        turnId: "t-ro",
+        memberName: "auditor",
+        role: "worker",
+        profile: {
+          id: "dsh-readonly",
+          driver: "dsh",
+          description: "readonly dsh",
+          program: "dsh",
+          config: { access: "read" },
+        },
+        cwd: wt.workspacePath,
+        rootWorkspace: repoDir,
+        workspaceMode: "share",
+        branchName: wt.branchName,
+        sandboxMode: "strict",
+        stateDir,
+        prompt: "audit",
+        contextFile: path.join(stateDir, "ctx.json"),
+        apiUrl: "http://127.0.0.1:1",
+        turnToken: "tok",
+        sessionRef: null,
+      });
+      assert.ok(roSandbox);
+      assert.equal(roSandbox.readOnly, true);
+
+      const editSandbox = resolveTurnSandboxConfig({
+        swarmId: "swm-ro",
+        turnId: "t-ed",
+        memberName: "coder",
+        role: "worker",
+        profile: {
+          id: "dsh",
+          driver: "dsh",
+          description: "edit dsh",
+          program: "dsh",
+          config: { access: "edit" },
+        },
+        cwd: wt.workspacePath,
+        rootWorkspace: repoDir,
+        workspaceMode: "share",
+        branchName: wt.branchName,
+        sandboxMode: "strict",
+        stateDir,
+        prompt: "edit",
+        contextFile: path.join(stateDir, "ctx.json"),
+        apiUrl: "http://127.0.0.1:1",
+        turnToken: "tok",
+        sessionRef: null,
+      });
+      assert.ok(editSandbox);
+      assert.equal(editSandbox.readOnly, undefined);
+
+      // Seatbelt & bwrap rules must deny/ro-bind BOTH rootWorkspace and workspacePath when readOnly=true
+      const sbProfile = buildMacosSeatbeltProfile(roSandbox);
+      assert.match(sbProfile, new RegExp(`\\(deny file-write\\* \\(subpath "${repoDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\)\\)`));
+      assert.match(sbProfile, new RegExp(`\\(deny file-write\\* \\(subpath "${wt.workspacePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\)\\)`));
+      assert.doesNotMatch(sbProfile, new RegExp(`\\(allow file-write\\* \\(subpath "${wt.workspacePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\)\\)`));
+
+      const bwrapArgs = buildLinuxBwrapArgs(roSandbox, "/bin/echo", ["ok"]);
+      const roIdx = bwrapArgs.indexOf("--ro-bind");
+      assert.ok(roIdx >= 0);
+      assert.equal(bwrapArgs.includes("--bind"), false, "readOnly share sandbox must not rw-bind worktree or .git");
+      assert.ok(
+        bwrapArgs.some((arg, i) => arg === "--ro-bind" && bwrapArgs[i + 1] === wt.workspacePath),
+        "readOnly share sandbox must --ro-bind workspacePath",
+      );
+
+      // On macOS, verify real sandbox-exec blocks writes to BOTH rootWorkspace AND share workspacePath
+      if (process.platform === "darwin") {
+        const res = await spawnProcess({
+          program: process.execPath,
+          args: [
+            "-e",
+            `
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const results = {};
+              for (const [k, dir] of [["root", process.env.RO_ROOT], ["ws", process.env.RO_WS]]) {
+                try {
+                  fs.writeFileSync(path.join(dir, "should-fail.txt"), "nope");
+                  results[k] = "ALLOWED";
+                } catch (e) {
+                  results[k] = e.code || "ERR";
+                }
+              }
+              console.log(JSON.stringify(results));
+            `,
+          ],
+          cwd: wt.workspacePath,
+          env: { ...process.env, RO_ROOT: repoDir, RO_WS: wt.workspacePath },
+          sandbox: roSandbox,
+        });
+        assert.equal(res.code, 0, `sandboxed readonly check failed: ${res.stderr}`);
+        const parsed = JSON.parse(res.stdout.trim()) as { root: string; ws: string };
+        assert.equal(parsed.root, "EPERM");
+        assert.equal(parsed.ws, "EPERM");
+        assert.equal(fs.existsSync(path.join(repoDir, "should-fail.txt")), false);
+        assert.equal(fs.existsSync(path.join(wt.workspacePath, "should-fail.txt")), false);
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

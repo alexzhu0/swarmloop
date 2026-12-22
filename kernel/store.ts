@@ -36,6 +36,7 @@ export interface StoreLoadStats {
 }
 
 interface LedgerBootRead {
+  exists: boolean;
   rawComplete: string;
   truncateToBytes: number | null;
   truncatedTrailingBytes: number;
@@ -150,8 +151,6 @@ function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } |
   };
 }
 
-const FAST_SEQ_PREFIX_RE = /^\s*\{\s*"seq"\s*:\s*(\d+)(?=\s*[,}])/;
-
 export class EventSourcedStore {
   readonly stateDir: string;
   readonly ledgerPath: string;
@@ -196,11 +195,11 @@ export class EventSourcedStore {
 
   private readLedgerForBoot(): LedgerBootRead {
     if (!fs.existsSync(this.ledgerPath)) {
-      return { rawComplete: "", truncateToBytes: null, truncatedTrailingBytes: 0 };
+      return { exists: false, rawComplete: "", truncateToBytes: null, truncatedTrailingBytes: 0 };
     }
     const buf = fs.readFileSync(this.ledgerPath);
     if (buf.length === 0) {
-      return { rawComplete: "", truncateToBytes: null, truncatedTrailingBytes: 0 };
+      return { exists: true, rawComplete: "", truncateToBytes: null, truncatedTrailingBytes: 0 };
     }
 
     // Every committed appendEventsSync write terminates with '\n' (0x0a).
@@ -209,6 +208,7 @@ export class EventSourcedStore {
       const lastNl = buf.lastIndexOf(0x0a);
       const validPrefixEnd = lastNl === -1 ? 0 : lastNl + 1;
       return {
+        exists: true,
         rawComplete: buf.subarray(0, validPrefixEnd).toString("utf8"),
         truncateToBytes: validPrefixEnd,
         truncatedTrailingBytes: buf.length - validPrefixEnd,
@@ -216,6 +216,7 @@ export class EventSourcedStore {
     }
 
     return {
+      exists: true,
       rawComplete: buf.toString("utf8"),
       truncateToBytes: null,
       truncatedTrailingBytes: 0,
@@ -306,26 +307,15 @@ export class EventSourcedStore {
 
     let tailReplayed = 0;
     let maxLedgerSeq = 0;
-    let sawAnyLedgerLine = false;
 
     if (ledger.rawComplete.length > 0) {
       const lines = ledger.rawComplete.split(/\r?\n/);
       for (let idx = 0; idx < lines.length; idx++) {
         const trimmed = lines[idx].trim();
         if (!trimmed) continue;
-        sawAnyLedgerLine = true;
 
-        const fastMatch = FAST_SEQ_PREFIX_RE.exec(trimmed);
-        if (fastMatch) {
-          const fastSeq = Number.parseInt(fastMatch[1], 10);
-          if (fastSeq > maxLedgerSeq) {
-            maxLedgerSeq = fastSeq;
-          }
-          if (fastSeq <= snapshot.snapshotSeq) {
-            continue;
-          }
-        }
-
+        // Validate every complete ledger line (even pre-snapshot) so mid-file corruption
+        // is never silently masked by snapshot.json or mutated before throwing.
         const event = parseLedgerEventLine(trimmed, idx + 1);
         if (event.seq > maxLedgerSeq) {
           maxLedgerSeq = event.seq;
@@ -355,7 +345,7 @@ export class EventSourcedStore {
       }
     }
 
-    if (sawAnyLedgerLine && maxLedgerSeq < snapshot.snapshotSeq) {
+    if (ledger.exists && maxLedgerSeq < snapshot.snapshotSeq) {
       this.replayFullLedger(
         `snapshotSeq ${snapshot.snapshotSeq} exceeds ledger max seq ${maxLedgerSeq}`,
         ledger,

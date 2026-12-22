@@ -13,7 +13,7 @@ npm test
 npm run sim:stress
 npm run demo
 ```
-- `npm test` (`node --test tests/*.test.ts`) must exit `0` with **55/55 tests passing across 8 suites** (including `tests/boundary.test.ts`, P0–P3 hardening, OS sandboxing, SSE streaming, crash-safe ledger truncation, and snapshot compaction).
+- `npm test` (`node --test tests/*.test.ts`) must exit `0` with **56/56 tests passing across 8 suites** (including `tests/boundary.test.ts`, P0–P3 hardening, OS sandboxing, SSE streaming, crash-safe ledger truncation, and snapshot compaction).
 - `npm run sim:stress` runs **50,000 randomized fault-injection steps** across 5 seeds with `determinismVerified: true` and `0` invariant violations.
 - `npm run demo` (`node bin/swarmloop.ts demo`) runs the offline multi-agent worktree + approval-card + merge + `why` walkthrough.
 
@@ -83,7 +83,7 @@ The agent only needs to print plain text (with `@member`, `@group`, or `@#channe
 ## 4. Production Hardening & Distributed Deployment (P0–P3)
 - **OS Write-Path Sandboxing (`--sandbox auto|strict|off`)**:
   - Defaults to `auto` (enforces macOS Seatbelt `sandbox-exec` or Linux `bwrap` when available; use `strict` to fail closed if unavailable, or `off` to disable).
-  - Supports both standard `.git/refs` and Git `reftable` repositories. When Swarmloop's outer OS sandbox is active, `dsh` and `codex` automatically disable their redundant inner sandboxes to avoid nested `sandbox_apply` failures while preserving kernel-enforced isolation.
+  - Supports both standard `.git/refs` and Git `reftable` repositories. When Swarmloop's outer OS sandbox is active, `dsh` and `codex` automatically disable their redundant inner sandboxes to avoid nested `sandbox_apply` failures while preserving kernel-enforced isolation (including read-only OS enforcement for `access: "read"` profiles like `dsh-readonly`).
 - **Distributed Kernel + Pull-Worker Topology**:
   - Run a kernel-only host with built-in lease/stall watchdog:
     ```bash
@@ -104,7 +104,7 @@ The agent only needs to print plain text (with `@member`, `@group`, or `@#channe
 - `swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]` — start kernel HTTP API, Web Dashboard, optional in-process Supervisor, and optional host watchdog
 - `swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]` — run standalone HTTP pull-worker
 - `swarmloop init --title "..." --goal "..." --workspace <repo> --coordinator <profile> [--max-session-tokens <N>] [--verify-command "<cmd>"]`
-- `swarmloop add --swarm <id> --name <name> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--channel <ch>] [--owns "<glob>"] [--tasks ...]`
+- `swarmloop add --swarm <id> --name <name> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--channel <ch>] [--owns "<glob>"] [--tasks "slice 1" --tasks "slice 2"]`
 - `swarmloop post --swarm <id> [--channel main] "Message with @member, @group, or @#channel"`
 - `swarmloop wait --swarm <id> [--since 0] [--as <member>] [--all] [--timeout 30000]` — zero-cost reactive long-poll
 - `swarmloop model --swarm <id> --name <member|group|all> --profile <newProfile> [--model <m>] [--reason "..."]`

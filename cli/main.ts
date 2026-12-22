@@ -86,13 +86,13 @@ Usage:
   swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]
   swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
   swarmloop demo
-  swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh]
-  swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
+  swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh] [--max-session-tokens <N>] [--verify-command "<cmd>"]
+  swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--owns "<glob>"] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
   swarmloop post --swarm <id> [--as human|coordinator] [--channel main] "Message mentioning @member"
   swarmloop ask --swarm <id> --key <k> --title "..." --text "..." --options "Opt A" --options "Opt B"
   swarmloop answer --swarm <id> --card <cardId> --option "Opt A"
   swarmloop model --swarm <id> --name <worker|group|all> --profile <newProfile> [--model <m>] [--reason "..."]
-  swarmloop kill --swarm <id> --name <worker|group> [--merge | --discard]
+  swarmloop kill --swarm <id> --name <worker|group> [--merge | --discard] [--verify-command "<cmd>"]
   swarmloop complete --swarm <id> --summary "..."
   swarmloop status [--swarm <id>]
   swarmloop board --swarm <id> [--since 0]
@@ -323,6 +323,9 @@ export async function runCli(argv: string[]): Promise<void> {
       const rootWorkspace = path.resolve(getStr(flags, "workspace") ?? process.cwd());
       const coordinatorProfile = getStr(flags, "coordinator") ?? "pi";
       const coordinatorModel = getStr(flags, "model");
+      if (flags["max-session-tokens"] === true) {
+        throw new Error("Missing integer value for --max-session-tokens.");
+      }
       const maxSessionTokensRaw = getStr(flags, "max-session-tokens");
       let limits: { maxSessionInputTokens?: number } | undefined;
       if (maxSessionTokensRaw !== undefined) {

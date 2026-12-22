@@ -28,6 +28,7 @@ export interface SandboxLaunchConfig {
   workspacePath: string;
   stateDir?: string;
   branchName?: string;
+  readOnly?: boolean;
   platform?: NodeJS.Platform;
   pathEnv?: string;
   binaryOverride?: string | null;
@@ -289,20 +290,26 @@ export function buildMacosSeatbeltProfile(config: SandboxLaunchConfig): string {
     `(deny file-write* (subpath "${escapeSeatbeltString(rootReal)}"))`,
   ];
 
-  if (config.workspaceMode === "inherit") {
-    if (wsReal !== rootReal && !isStrictlyInside(wsReal, rootReal)) {
+  if (config.workspaceMode === "inherit" || config.readOnly) {
+    const stateInsideWs = Boolean(
+      stateDirReal && stateDirReal !== wsReal && isStrictlyInside(stateDirReal, wsReal),
+    );
+    if (wsReal !== rootReal && !isStrictlyInside(wsReal, rootReal) && stateInsideWs) {
       lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(wsReal)}"))`);
     }
     if (
       stateDirReal &&
       stateDirReal !== rootReal &&
       stateDirReal !== wsReal &&
-      (isStrictlyInside(stateDirReal, rootReal) || isStrictlyInside(stateDirReal, wsReal))
+      (isStrictlyInside(stateDirReal, rootReal) || stateInsideWs)
     ) {
       lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(stateDirReal)}"))`);
     }
     if (workspacesRoot) {
       lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(workspacesRoot)}"))`);
+    }
+    if (wsReal !== rootReal && !stateInsideWs) {
+      lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(wsReal)}"))`);
     }
     return lines.join("\n");
   }
@@ -353,20 +360,26 @@ export function buildLinuxBwrapArgs(
     rootReal,
   ];
 
-  if (config.workspaceMode === "inherit") {
-    if (wsReal !== rootReal && !isStrictlyInside(wsReal, rootReal)) {
+  if (config.workspaceMode === "inherit" || config.readOnly) {
+    const stateInsideWs = Boolean(
+      stateDirReal && stateDirReal !== wsReal && isStrictlyInside(stateDirReal, wsReal),
+    );
+    if (wsReal !== rootReal && !isStrictlyInside(wsReal, rootReal) && stateInsideWs) {
       bwrapArgs.push("--ro-bind", wsReal, wsReal);
     }
     if (
       stateDirReal &&
       stateDirReal !== rootReal &&
       stateDirReal !== wsReal &&
-      (isStrictlyInside(stateDirReal, rootReal) || isStrictlyInside(stateDirReal, wsReal))
+      (isStrictlyInside(stateDirReal, rootReal) || stateInsideWs)
     ) {
       bwrapArgs.push("--bind", stateDirReal, stateDirReal);
     }
     if (workspacesRoot && fs.existsSync(workspacesRoot)) {
       bwrapArgs.push("--ro-bind", workspacesRoot, workspacesRoot);
+    }
+    if (wsReal !== rootReal && !stateInsideWs) {
+      bwrapArgs.push("--ro-bind", wsReal, wsReal);
     }
   } else {
     if (workspacesRoot && isStrictlyInside(wsReal, workspacesRoot) && fs.existsSync(workspacesRoot)) {

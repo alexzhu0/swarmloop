@@ -46,7 +46,7 @@
   - **原子 Stop-Hooks 校验**：在 Supervisor 与 HTTP 边界（`post` 中的 `[done]` 声明、`complete`、`/v1/jobs/:id/complete`）统一拦截未提交脏工作区（`DIRTY_WORKTREE`）、`--owns` 文件所有权越界（含 `git mv` 与未追踪文件，`OWNERSHIP_VIOLATION`）以及回合期间新到达的未读 `@mention`（`NEW_MENTIONS_ARRIVED`），驳回后带诊断信息自动重试。
   - **会话膨胀自动轮换**：通过 `init --max-session-tokens <N>` 触发 `MemberSessionRotated`，自动开启新会话并注入含任务 brief、近期进度、`git diffStat` 与未读增量的 Checkpoint Handoff Packet。
 - **P2 OS 写路径沙箱与实时 SSE 流式遥测**：
-  - **OS 内核级写路径隔离（`--sandbox auto|strict|off`）**：macOS 下基于 Seatbelt（`sandbox-exec`）、Linux 下基于 `bwrap`（兼容标准 `.git/refs` 与 Git `reftable` 后端），物理限制 `inherit` 成员只读、`share` 成员仅可写入自身 worktree 与窄化 `.git` 元数据、`branch` 成员仅可写入独立克隆；外层 OS 沙箱启用时自动避免 `dsh`/`codex` 嵌套沙箱冲突。
+  - **OS 内核级写路径隔离（`--sandbox auto|strict|off`）**：macOS 下基于 Seatbelt（`sandbox-exec`）、Linux 下基于 `bwrap`（兼容标准 `.git/refs` 与 Git `reftable` 后端），物理限制 `inherit` 及只读档案（如 `dsh-readonly`）成员只读、`share` 成员仅可写入自身 worktree 与窄化 `.git` 元数据、`branch` 成员仅可写入独立克隆；外层 OS 沙箱启用时自动避免 `dsh`/`codex` 嵌套沙箱冲突。
   - **零账本膨胀实时流（SSE）**：通过 `POST /v1/jobs/:id/stream`、`GET /v1/swarms/:id/streams` 与 `/v1/events/stream`（`event: turn_stream`）实时推送 `dsh` / `codex` / `acp` 及通用驱动的增量思考、工具调用与输出片段，仅驻留每 Swarm 有界环形缓冲区，绝不写入 `ledger.jsonl`，并在本地 Web 看板实时渲染。
 - **P3 确定性故障注入模拟器**：
   - 内置确定性伪随机模拟器（`sim/`，`npm run sim:stress`），在 5 组随机种子 × 10,000 步（共 50,000 步）下注入断网、限流、租约过期、崩溃、Stop-Hook 驳回与快照重启，端到端验证内核不变式与比特级确定性回放。
@@ -87,7 +87,8 @@ node bin/swarmloop.ts add --swarm <swarmId> \
   --name coder --profile dsh --workspace share \
   --owns "src/auth/**" \
   --brief "完成各自分片并在独立 worktree 提交，完成后 @reviewer" \
-  --tasks "实现 JWT 签发与校验" "改造路由中间件并补测"
+  --tasks "实现 JWT 签发与校验" \
+  --tasks "改造路由中间件并补测"
 
 node bin/swarmloop.ts add --swarm <swarmId> \
   --name reviewer --profile codex --workspace inherit \
@@ -140,7 +141,7 @@ node bin/swarmloop.ts why <swarmId>
 
 ## 测试、故障注入压测与真机多 CLI 实测
 
-### 离线单测与架构守卫（55/55 通过，8 个测试套件）
+### 离线单测与架构守卫（56/56 通过，8 个测试套件）
 ```bash
 npm test
 # 等价于：node --test tests/*.test.ts
