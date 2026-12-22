@@ -143,10 +143,26 @@ export function matchFileGlob(filePath: string, pattern: string): boolean {
   return false;
 }
 
-const DONE_CLAIM_RE = /^(?:@[#a-z0-9][a-z0-9_-]*[\s,:]*)*\[done\]/i;
+const DONE_LINE_START_RE =
+  /^\s*(?:@[#a-z0-9][a-z0-9_-]*[\s,:\-—]*)*\[done\](?=$|[\s.,!?:;)\]-])/im;
+const DONE_SENTENCE_START_RE =
+  /[.!?]\s+(?:@[#a-z0-9][a-z0-9_-]*[\s,:\-—]*)*\[done\](?=$|[\s.,!?:;)\]-])/i;
+const DONE_LINE_END_RE =
+  /(?:^|[\s,:\-—(])(?:@[#a-z0-9][a-z0-9_-]*[\s,:\-—]*)*\[done\](?:[\s,:\-—]*@[#a-z0-9][a-z0-9_-]*)*[\s.!?]*$/im;
+const NEGATED_OR_QUOTED_DONE_RE =
+  /\b(?:not|never|don't|dont|isn't|isnt|aren't|arent|post|say|reply|write|emit|send)\s+(?:with\s+|to\s+)?(?:@[#a-z0-9][a-z0-9_-]*[\s,:\-—]*)*\[done\]/i;
 
 export function isDoneClaimText(text: string): boolean {
-  return DONE_CLAIM_RE.test(text.trim());
+  const trimmed = text.trim();
+  if (!/\[done\]/i.test(trimmed)) return false;
+  if (DONE_LINE_START_RE.test(trimmed)) return true;
+  if (DONE_SENTENCE_START_RE.test(trimmed)) {
+    return !NEGATED_OR_QUOTED_DONE_RE.test(trimmed);
+  }
+  if (DONE_LINE_END_RE.test(trimmed) && !NEGATED_OR_QUOTED_DONE_RE.test(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 export function findOwnershipViolations(changedFiles: string[], owns: string[]): string[] {
@@ -206,7 +222,7 @@ export function evaluateTurnStopHooks(params: {
   }
 
   // If coordinator claims [done] / complete, verify no living isolated worker has uncommitted dirty worktrees
-  if (member.role === "coordinator" && claimsDone && !hasOpenApprovalCard) {
+  if (member.role === "coordinator" && claimsDone) {
     const dirtyWorkers: string[] = [];
     for (const m of Object.values(swarm.members)) {
       if (m.state === "killed") continue;

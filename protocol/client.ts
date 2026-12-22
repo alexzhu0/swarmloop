@@ -233,6 +233,8 @@ export class SwarmHttpClient {
       summary?: string;
       sessionRef?: SessionRef | null;
       usage?: TokenUsage;
+      finalPost?: { body: string; channel?: string; mentions?: string[] };
+      completeSwarmSummary?: string;
     },
   ): Promise<{ ok: boolean; events: unknown[] }> {
     return this.request("POST", `/v1/jobs/${encodeURIComponent(jobId)}/complete`, input ?? {});

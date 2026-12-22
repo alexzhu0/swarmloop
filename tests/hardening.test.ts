@@ -1336,16 +1336,24 @@ rl.on("line", (line) => {
   });
 
   it("gates mid-turn turn-authenticated action:'post' [done] claims on dirty share/branch worktrees and owns violations without blocking normal progress posts", async () => {
-    // 1. Unit check isDoneClaimText for leading @mentions and instruction false-positive avoidance
+    // 1. Unit check isDoneClaimText for leading @mentions, multiline, sentence-prefixed, trailing, and false-positive guards
     assert.equal(isDoneClaimText("[done] Finished all tasks"), true);
     assert.equal(isDoneClaimText("@coordinator [done] ready for merge"), true);
     assert.equal(isDoneClaimText("@coordinator, @reviewer: [DONE] verified"), true);
+    assert.equal(isDoneClaimText("@coordinator - [done] ready"), true);
     assert.equal(isDoneClaimText("@coordinator\n[done] committed"), true);
+    assert.equal(isDoneClaimText("Implemented parser.\n@coordinator [done]"), true);
+    assert.equal(isDoneClaimText("All set! @coordinator [done] ready for review"), true);
+    assert.equal(isDoneClaimText("Committed feature. [done] @coordinator"), true);
     assert.equal(
       isDoneClaimText("@reviewer Confirm multiply.ts and post @coordinator [done] approved."),
       false,
     );
+    assert.equal(isDoneClaimText("@reviewer Confirm multiply.ts and post @coordinator [done]"), false);
+    assert.equal(isDoneClaimText("Please don't post @coordinator [done]"), false);
     assert.equal(isDoneClaimText("Still working, not [done] yet"), false);
+    assert.equal(isDoneClaimText("Still working, not [done]"), false);
+    assert.equal(isDoneClaimText("Use `[done]` when finished"), false);
 
     const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-post-gate-");
     const store = new EventSourcedStore(stateDir);
@@ -1394,20 +1402,26 @@ rl.on("line", (line) => {
       const shareClient = new SwarmHttpClient({ apiUrl: server.url, token: shareClaim.job.turnToken });
       const shareWs = shareClaim.job.workspacePath;
 
-      // Dirty + out-of-bounds file -> mid-turn "@coordinator [done]" MUST be rejected with 409 STOP_HOOK_REJECTED
+      // Dirty + out-of-bounds file -> mid-turn "@coordinator [done]" (including multiline & prose-prefixed) MUST be rejected with 409 STOP_HOOK_REJECTED
       fs.writeFileSync(path.join(shareWs, "forbidden.ts"), "export const nope = 1;\n", "utf8");
-      await assert.rejects(
-        () =>
-          shareClient.action("swm-pg", {
-            action: "post",
-            body: "@coordinator [done] finished!",
-          }),
-        (err: Error & { code?: string; statusCode?: number }) =>
-          err.statusCode === 409 &&
-          err.code === "STOP_HOOK_REJECTED" &&
-          err.message.includes("DIRTY_WORKTREE") &&
-          err.message.includes("OWNERSHIP_VIOLATION"),
-      );
+      for (const body of [
+        "@coordinator [done] finished!",
+        "Implemented feature.\n@coordinator [done]",
+        "All set! @coordinator [done] ready to merge",
+      ]) {
+        await assert.rejects(
+          () =>
+            shareClient.action("swm-pg", {
+              action: "post",
+              body,
+            }),
+          (err: Error & { code?: string; statusCode?: number }) =>
+            err.statusCode === 409 &&
+            err.code === "STOP_HOOK_REJECTED" &&
+            err.message.includes("DIRTY_WORKTREE") &&
+            err.message.includes("OWNERSHIP_VIOLATION"),
+        );
+      }
       // Coordinator MUST NOT be woken!
       assert.equal(listReadyMembers(store.getState().swarms["swm-pg"]).includes("coordinator"), false);
 
@@ -1603,8 +1617,13 @@ rl.on("line", (line) => {
       assert.match(workerTurns[2].prompt, /completed parser step 1/);
       assert.match(workerTurns[2].prompt, /completed parser step 2/);
       assert.match(workerTurns[2].prompt, /Workspace Git State/);
+      assert.match(workerTurns[2].prompt, /parser\.ts/);
       assert.match(workerTurns[2].prompt, /proceed to step 3 \(post-rotation checkpoint\)/);
-      assert.ok(workerTurns[2].contextJson.checkpointHandoff);
+      const cp = workerTurns[2].contextJson.checkpointHandoff as {
+        workspaceSummary?: { diffStat?: string };
+      };
+      assert.ok(cp);
+      assert.match(cp.workspaceSummary?.diffStat ?? "", /parser\.ts/);
 
       const swarm = store.getState().swarms["swm-rot-e2e"];
       assert.equal(swarm.members.builder.sessionRotationCount, 1);
@@ -1938,6 +1957,307 @@ rl.on("line", (line) => {
           });
         });
       }
+    } finally {
+      await server.close();
+      for (const c of cleanups) c();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces atomic Stop-Hooks, retry feedback, multi-worker escalation, shutdown release, and sessionRef validation on SwarmPullWorker", async () => {
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-pull-hooks-");
+    const cleanups: Array<() => void> = [];
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+
+      // Part 1: Atomic Stop-Hooks on non-[done] final post + retry prompt feedback + self-fix + session rotation over HTTP
+      let coderAttempts = 0;
+      let retrySawStopHookFeedback = false;
+      let rotatedTurnSawBranchDiffStat = false;
+      let coordTurns = 0;
+
+      const registry1 = new ProfileRegistry({
+        "ph-coord": {
+          id: "ph-coord",
+          driver: "script",
+          description: "Pull-hook coordinator",
+          config: { handler: "ph-coord" },
+        },
+        "ph-coder": {
+          id: "ph-coder",
+          driver: "script",
+          description: "Pull-hook coder",
+          config: { handler: "ph-coder" },
+        },
+      });
+
+      cleanups.push(
+        registerScriptHandler("ph-coord", async (input) => {
+          coordTurns += 1;
+          const tc = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+          if (coordTurns === 1) {
+            await tc.action(input.swarmId, {
+              action: "add",
+              name: "coder",
+              profile: "ph-coder",
+              workspace: "share",
+              brief: "Implement feature.ts cleanly",
+            });
+            return { text: "Assigned @coder." };
+          }
+          if (coordTurns === 2) {
+            // Must ONLY be woken AFTER coder actually committed feature.ts (not on dirty attempt 1!)
+            const coderWs = store.getState().swarms[input.swarmId].members.coder.workspacePath;
+            assert.equal(git(coderWs, ["status", "--porcelain"]), "", "coordinator must not wake while coder worktree is dirty");
+            return { text: "@coder now verify on rotated session" };
+          }
+          await tc.action(input.swarmId, { action: "kill", name: "coder", merge: true });
+          await tc.action(input.swarmId, { action: "complete", summary: "Pull-worker Stop-Hook + rotation verified" });
+          return { text: "All done." };
+        }),
+        registerScriptHandler("ph-coder", async (input) => {
+          coderAttempts += 1;
+          if (coderAttempts === 1) {
+            // Leave feature.ts uncommitted and return a plain text mention (NO [done]!) -> MUST NOT wake @coordinator!
+            fs.writeFileSync(path.join(input.cwd, "feature.ts"), "export const feat = 1;\n", "utf8");
+            return {
+              text: "Finished feature.ts! @coordinator",
+              sessionRef: { profile: "ph-coder", sessionId: "ph-sess-1" },
+              usage: { inputTokens: 1_200, outputTokens: 100 },
+            };
+          }
+          if (coderAttempts === 2) {
+            if (
+              input.prompt.includes("PREVIOUS TURN REJECTED BY STOP-HOOK") &&
+              input.prompt.includes("DIRTY_WORKTREE") &&
+              input.prompt.includes("feature.ts")
+            ) {
+              retrySawStopHookFeedback = true;
+            }
+            git(input.cwd, ["add", "feature.ts"]);
+            git(input.cwd, ["commit", "-m", "feat: commit feature.ts after stop-hook feedback"]);
+            return {
+              text: "@coordinator [done] committed feature.ts",
+              sessionRef: { profile: "ph-coder", sessionId: "ph-sess-1" },
+              usage: { inputTokens: 1_200, outputTokens: 100 },
+            };
+          }
+          // Turn 3 (after crossing maxSessionInputTokens=1000 on attempt 2): must receive Checkpoint Handoff with committed feature.ts diffStat
+          if (
+            input.sessionRef === null &&
+            input.prompt.includes("CHECKPOINT HANDOFF PACKET") &&
+            input.prompt.includes("feature.ts")
+          ) {
+            rotatedTurnSawBranchDiffStat = true;
+          }
+          return {
+            text: "@coordinator [done] verified on fresh rotated session",
+            sessionRef: { profile: "ph-coder", sessionId: "ph-sess-2" },
+            usage: { inputTokens: 150, outputTokens: 40 },
+          };
+        }),
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-hooks",
+        title: "Pull Worker Stop-Hooks & Rotation",
+        goal: "Verify atomic Stop-Hooks, retry feedback, and HTTP rotation",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "ph-coord",
+        limits: { maxSessionInputTokens: 1_000 },
+      });
+
+      const worker1 = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registry1,
+        workerId: "pw-hooks-1",
+        stateDir: path.join(tmpRoot, "pw-hooks-1"),
+        swarmId: "swm-pull-hooks",
+        maxStopHookRetries: 2,
+        pollIntervalMs: 30,
+        leaseMs: 5_000,
+        heartbeatIntervalMs: 1_000,
+      });
+      worker1.start();
+      await waitUntil(() => store.getState().swarms["swm-pull-hooks"].status === "completed", 8_000);
+      const stats1 = worker1.getStats();
+      await worker1.stop();
+
+      assert.equal(coderAttempts, 3);
+      assert.equal(coordTurns, 3);
+      assert.equal(retrySawStopHookFeedback, true, "retried pull-worker turn must receive Stop-Hook violation feedback");
+      assert.equal(rotatedTurnSawBranchDiffStat, true, "HTTP rotated turn must receive committed branch diffStat");
+      assert.equal(stats1.stopHookRejections, 1);
+
+      // Part 2: Cross-worker maxStopHookRetries escalation to @coordinator + unconfigured profile non-stealing
+      let stubbornRuns = 0;
+      let coordEscalated = false;
+      const registryEsc = new ProfileRegistry({
+        "esc-coord": {
+          id: "esc-coord",
+          driver: "script",
+          description: "Escalation coord",
+          config: { handler: "esc-coord" },
+        },
+        "esc-stubborn": {
+          id: "esc-stubborn",
+          driver: "script",
+          description: "Always dirty worker",
+          config: { handler: "esc-stubborn" },
+        },
+      });
+      const registryUnrelated = new ProfileRegistry({
+        "other-only": {
+          id: "other-only",
+          driver: "script",
+          description: "Unrelated profile",
+          config: { handler: "esc-stubborn" },
+        },
+      });
+      cleanups.push(
+        registerScriptHandler("esc-coord", async (input) => {
+          const tc = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+          if (input.prompt.includes("[STOP-HOOK ESCALATION]")) {
+            coordEscalated = true;
+            await tc.action(input.swarmId, { action: "kill", name: "dirtyw", discard: true });
+            await tc.action(input.swarmId, { action: "complete", summary: "Handled pull-worker escalation" });
+            return { text: "Escalation resolved." };
+          }
+          await tc.action(input.swarmId, {
+            action: "add",
+            name: "dirtyw",
+            profile: "esc-stubborn",
+            workspace: "share",
+            brief: "Leave dirty files",
+          });
+          return { text: "Added @dirtyw." };
+        }),
+        registerScriptHandler("esc-stubborn", async (input) => {
+          stubbornRuns += 1;
+          fs.writeFileSync(path.join(input.cwd, "dirty.ts"), "export const bad = 1;\n", "utf8");
+          return { text: "@coordinator [done] never committed" };
+        }),
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-esc",
+        title: "Cross-Worker Stop-Hook Escalation",
+        goal: "Verify maxStopHookRetries across two pull workers",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "esc-coord",
+      });
+
+      // Unrelated worker without esc-coord/esc-stubborn in its registry must NOT steal jobs
+      const unrelatedWorker = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryUnrelated,
+        workerId: "pw-unrelated",
+        stateDir: path.join(tmpRoot, "pw-unrelated"),
+        swarmId: "swm-pull-esc",
+        pollIntervalMs: 30,
+      });
+      assert.equal(await unrelatedWorker.pollOnce(), false, "worker must not claim profiles missing from its registry");
+
+      const pwA = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryEsc,
+        workerId: "pw-esc-a",
+        stateDir: path.join(tmpRoot, "pw-esc-a"),
+        swarmId: "swm-pull-esc",
+        maxStopHookRetries: 1,
+        pollIntervalMs: 25,
+      });
+      const pwB = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryEsc,
+        workerId: "pw-esc-b",
+        stateDir: path.join(tmpRoot, "pw-esc-b"),
+        swarmId: "swm-pull-esc",
+        maxStopHookRetries: 1,
+        pollIntervalMs: 25,
+      });
+      pwA.start();
+      pwB.start();
+      await waitUntil(() => store.getState().swarms["swm-pull-esc"].status === "completed", 8_000);
+      await pwA.stop();
+      await pwB.stop();
+
+      assert.equal(stubbornRuns, 2, "two pull workers must enforce maxStopHookRetries=1 globally (2 total attempts)");
+      assert.equal(coordEscalated, true, "exhausted Stop-Hook retries must notify @coordinator");
+
+      // Part 3: Malformed sessionRef validation on /v1/jobs/:id/complete + graceful worker.stop() immediate lease release
+      let holdStarted = false;
+      const registryHold = new ProfileRegistry({
+        "hold-prof": {
+          id: "hold-prof",
+          driver: "script",
+          description: "Holds until aborted",
+          config: { handler: "hold-handler" },
+        },
+      });
+      cleanups.push(
+        registerScriptHandler("hold-handler", async (input) => {
+          holdStarted = true;
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 10_000);
+            t.unref?.();
+            input.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return { text: "aborted" };
+        }),
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-stop",
+        title: "Graceful Shutdown & Validation",
+        goal: "Release lease immediately on stop() and reject bad sessionRef",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "hold-prof",
+      });
+
+      const stopWorker = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryHold,
+        workerId: "pw-stop-1",
+        stateDir: path.join(tmpRoot, "pw-stop-1"),
+        swarmId: "swm-pull-stop",
+        leaseMs: 60_000,
+        pollIntervalMs: 25,
+      });
+      stopWorker.start();
+      await waitUntil(() => holdStarted, 3_000);
+      await stopWorker.stop();
+
+      // Lease must be released immediately (NOT stuck for 60s!) so another client can claim right away
+      const reclaimed = await client.claimJob({
+        workerId: "pw-reclaim",
+        swarmId: "swm-pull-stop",
+        memberName: "coordinator",
+      });
+      assert.ok(reclaimed.job, "job lease should be immediately reclaimable after graceful worker.stop()");
+
+      // Malformed sessionRef must be rejected with 400 INVALID_PAYLOAD
+      const reclaimClient = new SwarmHttpClient({ apiUrl: server.url, token: reclaimed.job.turnToken });
+      await assert.rejects(
+        () =>
+          reclaimClient.completeJob(reclaimed.job!.jobId, {
+            workerId: "pw-reclaim",
+            sessionRef: { profile: "", sessionId: "" },
+          }),
+        (err: Error & { code?: string; statusCode?: number }) =>
+          err.statusCode === 400 && err.code === "INVALID_PAYLOAD",
+      );
+      await reclaimClient.completeJob(reclaimed.job.jobId, { workerId: "pw-reclaim", summary: "Cleanly done" });
     } finally {
       await server.close();
       for (const c of cleanups) c();

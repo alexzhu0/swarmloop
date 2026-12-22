@@ -152,7 +152,14 @@ export function isGitRepoWithCommit(dir: string): boolean {
   }
 }
 
-export function getWorkspaceGitSummary(workspacePath: string): {
+export function getWorkspaceGitSummary(
+  workspacePath: string,
+  options?: {
+    rootWorkspace?: string;
+    branchName?: string;
+    mode?: WorkspaceMode;
+  },
+): {
   statusShort: string;
   diffStat: string;
   branch: string;
@@ -161,10 +168,44 @@ export function getWorkspaceGitSummary(workspacePath: string): {
     return { statusShort: "", diffStat: "", branch: "" };
   }
   try {
-    const branch = runGit(workspacePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    const statusShort = runGit(workspacePath, ["status", "--short"]);
-    const diffStat = runGit(workspacePath, ["diff", "--stat"]);
-    return { branch, statusShort, diffStat };
+    const wsReal = resolveRealPath(workspacePath);
+    const branch = runGit(wsReal, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const statusShort = runGit(wsReal, ["status", "--short"]);
+    let workingDiffStat = "";
+    try {
+      workingDiffStat = runGit(wsReal, ["diff", "--stat", "HEAD"]);
+    } catch {
+      try {
+        workingDiffStat = runGit(wsReal, ["diff", "--stat"]);
+      } catch {
+        workingDiffStat = "";
+      }
+    }
+
+    let branchDiffStat = "";
+    if (options?.mode === "share" && options.rootWorkspace && options.branchName) {
+      try {
+        const rootReal = resolveRealPath(options.rootWorkspace);
+        branchDiffStat = runGit(rootReal, ["diff", "--stat", `HEAD...${options.branchName}`]);
+      } catch {
+        branchDiffStat = "";
+      }
+    } else if (options?.mode === "branch") {
+      try {
+        branchDiffStat = runGit(wsReal, ["diff", "--stat", "origin/HEAD...HEAD"]);
+      } catch {
+        branchDiffStat = "";
+      }
+    }
+
+    const diffParts: string[] = [];
+    if (branchDiffStat) {
+      diffParts.push(workingDiffStat ? `Branch vs base:\n${branchDiffStat}` : branchDiffStat);
+    }
+    if (workingDiffStat) {
+      diffParts.push(branchDiffStat ? `Uncommitted:\n${workingDiffStat}` : workingDiffStat);
+    }
+    return { branch, statusShort, diffStat: diffParts.join("\n") };
   } catch {
     return { statusShort: "", diffStat: "", branch: "" };
   }

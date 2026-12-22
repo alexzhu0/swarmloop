@@ -558,7 +558,11 @@ export class SwarmSupervisor {
           p.seq <= turn.boardCursorEnd &&
           isPostVisibleToMember(p, member),
       );
-      const workspaceSummary = getWorkspaceGitSummary(member.workspacePath);
+      const workspaceSummary = getWorkspaceGitSummary(member.workspacePath, {
+        rootWorkspace: swarmBefore.rootWorkspace,
+        branchName: member.branchName,
+        mode: member.workspaceMode,
+      });
       const contextFile = writeTurnContextFile({
         stateDir: this.store.stateDir,
         swarm: swarmBefore,

@@ -85,6 +85,35 @@ export function writeUntrustedDataFile(
   };
 }
 
+function getPriorStopHookRejection(
+  swarm: SwarmState,
+  memberName: string,
+  currentTurn: TurnRecord,
+): TurnRecord | undefined {
+  let latest: TurnRecord | undefined;
+  for (const t of Object.values(swarm.turns)) {
+    if (t.memberName !== memberName || t.turnId === currentTurn.turnId) continue;
+    if (t.startedAtMs > currentTurn.startedAtMs) continue;
+    if (
+      !latest ||
+      t.startedAtMs > latest.startedAtMs ||
+      (t.startedAtMs === latest.startedAtMs && (t.finishedAtMs ?? 0) > (latest.finishedAtMs ?? 0))
+    ) {
+      latest = t;
+    }
+  }
+  if (
+    latest &&
+    latest.status === "failed" &&
+    latest.error &&
+    latest.error.includes("STOP_HOOK_REJECTED") &&
+    latest.boardCursorStart === currentTurn.boardCursorStart
+  ) {
+    return latest;
+  }
+  return undefined;
+}
+
 export function writeTurnContextFile(params: {
   stateDir: string;
   swarm: SwarmState;
@@ -96,6 +125,7 @@ export function writeTurnContextFile(params: {
   const dir = path.join(path.resolve(params.stateDir), "context", params.swarm.swarmId);
   fs.mkdirSync(dir, { recursive: true });
   const filePath = path.join(dir, `turn-${params.turn.turnId}-${params.member.name}.json`);
+  const priorRejection = getPriorStopHookRejection(params.swarm, params.member.name, params.turn);
   const payload = {
     swarmId: params.swarm.swarmId,
     title: params.swarm.title,
@@ -121,6 +151,12 @@ export function writeTurnContextFile(params: {
       causalHop: params.turn.causalHop,
       triggerPostSeqs: params.turn.triggerPostSeqs,
     },
+    previousRejection: priorRejection
+      ? {
+          turnId: priorRejection.turnId,
+          error: priorRejection.error,
+        }
+      : undefined,
     checkpointHandoff:
       params.turn.handoffMode === "checkpoint_handoff"
         ? {
@@ -202,11 +238,20 @@ export function buildTurnPrompt(params: {
 }): string {
   const { swarm, member, turn, unreadPosts, contextFile, workspaceSummary } = params;
   const mode: HandoffMode = turn.handoffMode;
+  const priorRejection = getPriorStopHookRejection(swarm, member.name, turn);
+  const rejectionSection = priorRejection
+    ? [
+        `[PREVIOUS TURN REJECTED BY STOP-HOOK · turn=${priorRejection.turnId}]`,
+        priorRejection.error ?? "Stop-Hook verification failed.",
+        "Fix all listed host verification issues (e.g., commit dirty worktree files or revert out-of-bounds edits) before finishing this turn.",
+      ].join("\n")
+    : null;
 
   if (mode === "native_resume") {
     return [
       `[SWARMLOOP RESUME · swarm=${swarm.swarmId} · member=@${member.name} · turn=${turn.turnId}]`,
       `Context JSON: ${contextFile}`,
+      ...(rejectionSection ? ["", rejectionSection] : []),
       "",
       "Unread board messages since your last turn:",
       formatPostsSection(unreadPosts),
@@ -269,6 +314,10 @@ export function buildTurnPrompt(params: {
         "=== END HANDOFF PACKET ===",
       ].join("\n"),
     );
+  }
+
+  if (rejectionSection) {
+    sections.push(rejectionSection);
   }
 
   sections.push(`Unread Board Delta:\n${formatPostsSection(unreadPosts)}`);

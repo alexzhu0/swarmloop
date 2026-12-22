@@ -50,7 +50,27 @@ export interface PullWorkerStats {
 interface ActiveJobEntry {
   job: ClaimedJob;
   controller: AbortController;
+  abortReason?: "shutdown" | "lease_lost";
   promise: Promise<void>;
+}
+
+function countPriorStopHookRejections(
+  swarm: SwarmState,
+  memberName: string,
+  currentTurnId: string,
+): number {
+  const memberTurns = Object.values(swarm.turns)
+    .filter((t) => t.memberName === memberName && t.turnId !== currentTurnId && t.status !== "claimed")
+    .sort((a, b) => (b.finishedAtMs ?? b.startedAtMs) - (a.finishedAtMs ?? a.startedAtMs));
+  let count = 0;
+  for (const t of memberTurns) {
+    if (t.status === "failed" && t.error && t.error.includes("STOP_HOOK_REJECTED")) {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
 }
 
 function getHttpErrorCode(err: unknown): string | undefined {
@@ -93,8 +113,10 @@ export class SwarmPullWorker {
 
   private readonly client: SwarmHttpClient;
   private readonly activeJobs: Map<string, ActiveJobEntry>;
+  private readonly inFlightClaims: Set<Promise<unknown>>;
   private readonly stopHookRejectionsByMember: Map<string, number>;
   private started: boolean;
+  private stopping: boolean;
   private polling: boolean;
   private pollTimer?: ReturnType<typeof setTimeout>;
 
@@ -137,8 +159,10 @@ export class SwarmPullWorker {
 
     this.client = new SwarmHttpClient({ apiUrl: this.apiUrl });
     this.activeJobs = new Map();
+    this.inFlightClaims = new Set();
     this.stopHookRejectionsByMember = new Map();
     this.started = false;
+    this.stopping = false;
     this.polling = false;
 
     this.claimedCount = 0;
@@ -160,19 +184,25 @@ export class SwarmPullWorker {
 
   start(): void {
     if (this.started) return;
+    this.stopping = false;
     this.started = true;
     this.scheduleNextPoll(0);
   }
 
   async stop(): Promise<void> {
-    if (!this.started && this.activeJobs.size === 0) return;
+    if (!this.started && this.activeJobs.size === 0 && this.inFlightClaims.size === 0) return;
     this.started = false;
+    this.stopping = true;
     if (this.pollTimer !== undefined) {
       clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
+    if (this.inFlightClaims.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightClaims));
+    }
     const pending: Promise<void>[] = [];
     for (const entry of this.activeJobs.values()) {
+      entry.abortReason = "shutdown";
       entry.controller.abort();
       pending.push(entry.promise);
     }
@@ -242,26 +272,59 @@ export class SwarmPullWorker {
   }
 
   private async claimOneJob(): Promise<boolean> {
-    const res = await this.client.claimJob({
+    if (this.stopping) return false;
+    const registeredProfiles = this.registry.list().map((p) => p.id);
+    const effectiveProfiles =
+      this.profiles ?? (registeredProfiles.length > 0 ? registeredProfiles : undefined);
+    const claimPromise = this.client.claimJob({
       workerId: this.workerId,
       swarmId: this.swarmId,
       memberName: this.memberName,
-      profiles: this.profiles,
+      profiles: effectiveProfiles,
       leaseMs: this.leaseMs,
       sameProfileForkSupported: this.sameProfileForkSupported,
     });
+    this.inFlightClaims.add(claimPromise);
+    let res: Awaited<typeof claimPromise>;
+    try {
+      res = await claimPromise;
+    } finally {
+      this.inFlightClaims.delete(claimPromise);
+    }
     if (!res.job) return false;
 
     const job = res.job;
+    if (this.stopping) {
+      const releaseClient = new SwarmHttpClient({ apiUrl: this.apiUrl, token: job.turnToken });
+      try {
+        await releaseClient.failJob(job.jobId, {
+          workerId: this.workerId,
+          error: "worker_shutdown",
+          errorKind: "fatal_crash",
+          rewindCursor: true,
+          resetState: "waiting",
+        });
+      } catch {
+        // best-effort lease release on shutdown
+      }
+      return false;
+    }
+
     this.claimedCount += 1;
     const controller = new AbortController();
-    const promise = this.executeJob(job, controller).finally(() => {
+    const entry: ActiveJobEntry = {
+      job,
+      controller,
+      promise: Promise.resolve(),
+    };
+    const promise = this.executeJob(job, entry).finally(() => {
       this.activeJobs.delete(job.jobId);
-      if (this.started) {
+      if (this.started && !this.stopping) {
         this.scheduleNextPoll(0);
       }
     });
-    this.activeJobs.set(job.jobId, { job, controller, promise });
+    entry.promise = promise;
+    this.activeJobs.set(job.jobId, entry);
     return true;
   }
 
@@ -327,7 +390,29 @@ export class SwarmPullWorker {
     this.failedCount += 1;
   }
 
-  private async executeJob(job: ClaimedJob, controller: AbortController): Promise<void> {
+  private async releaseJobOnShutdown(job: ClaimedJob, jobClient: SwarmHttpClient): Promise<void> {
+    let alreadyAuthored = false;
+    try {
+      const freshSwarm = await jobClient.getSwarm(job.swarmId);
+      alreadyAuthored = hasTurnAuthoredBoardAction(freshSwarm, job.turnId);
+    } catch {
+      // ignore if server is unreachable during shutdown
+    }
+    try {
+      await jobClient.failJob(job.jobId, {
+        workerId: this.workerId,
+        error: "worker_shutdown",
+        errorKind: "fatal_crash",
+        rewindCursor: !alreadyAuthored,
+        resetState: "waiting",
+      });
+    } catch {
+      // ignore if server already closed or lease already released
+    }
+  }
+
+  private async executeJob(job: ClaimedJob, entry: ActiveJobEntry): Promise<void> {
+    const controller = entry.controller;
     const signal = controller.signal;
     const jobClient = new SwarmHttpClient({ apiUrl: this.apiUrl, token: job.turnToken });
 
@@ -358,6 +443,7 @@ export class SwarmPullWorker {
               code === "FORBIDDEN_ACTION"
             ) {
               this.leaseLosses += 1;
+              entry.abortReason = "lease_lost";
               this.onLog(
                 `job ${job.jobId} (@${job.memberName}) lost lease (${code ?? status}); aborting local execution`,
               );
@@ -376,9 +462,15 @@ export class SwarmPullWorker {
     }
 
     let consecutiveFailures = 0;
+    let priorStopHookRejections = 0;
     try {
       const swarm: SwarmState = await jobClient.getSwarm(job.swarmId);
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        if (entry.abortReason === "shutdown") {
+          await this.releaseJobOnShutdown(job, jobClient);
+        }
+        return;
+      }
 
       const member = swarm.members[job.memberName];
       const turn = swarm.turns[job.turnId];
@@ -386,9 +478,14 @@ export class SwarmPullWorker {
         return;
       }
       consecutiveFailures = member.consecutiveFailures ?? 0;
+      priorStopHookRejections = countPriorStopHookRejections(swarm, member.name, turn.turnId);
 
       const { profile, adapter } = this.registry.resolve(job.profile);
-      const workspaceSummary = getWorkspaceGitSummary(job.workspacePath);
+      const workspaceSummary = getWorkspaceGitSummary(job.workspacePath, {
+        rootWorkspace: swarm.rootWorkspace,
+        branchName: member.branchName,
+        mode: member.workspaceMode,
+      });
       const contextFile = writeTurnContextFile({
         stateDir: this.stateDir,
         swarm,
@@ -431,7 +528,12 @@ export class SwarmPullWorker {
         signal,
       });
 
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        if (entry.abortReason === "shutdown") {
+          await this.releaseJobOnShutdown(job, jobClient);
+        }
+        return;
+      }
 
       if (output.error) {
         const classified =
@@ -451,6 +553,8 @@ export class SwarmPullWorker {
 
       const parsed = parseTurnReceipt(output.text ?? "");
       let receiptPostedOrAsked = false;
+      let finalPost: { body: string } | undefined;
+      let completeSwarmSummary: string | undefined;
 
       if (parsed.hasReceipt && parsed.receipt) {
         const ops = parsed.receipt;
@@ -510,11 +614,11 @@ export class SwarmPullWorker {
           }
         }
         if (ops.post) {
-          await jobClient.action(job.swarmId, { action: "post", body: ops.post });
+          finalPost = { body: ops.post };
           receiptPostedOrAsked = true;
         }
         if (ops.complete) {
-          await jobClient.action(job.swarmId, { action: "complete", summary: ops.complete });
+          completeSwarmSummary = ops.complete;
           receiptPostedOrAsked = true;
         }
       }
@@ -523,25 +627,34 @@ export class SwarmPullWorker {
         const freshSwarm = await jobClient.getSwarm(job.swarmId);
         const alreadyActed = hasTurnAuthoredBoardAction(freshSwarm, job.turnId);
         if (!alreadyActed) {
-          await jobClient.action(job.swarmId, {
-            action: "post",
-            body: parsed.cleanText,
-          });
+          finalPost = { body: parsed.cleanText };
         }
       }
 
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        if (entry.abortReason === "shutdown") {
+          await this.releaseJobOnShutdown(job, jobClient);
+        }
+        return;
+      }
 
       await jobClient.completeJob(job.jobId, {
         workerId: this.workerId,
         summary: parsed.cleanText.slice(0, 140) || "completed",
         sessionRef: output.sessionRef,
         usage: output.usage,
+        ...(finalPost ? { finalPost } : {}),
+        ...(completeSwarmSummary ? { completeSwarmSummary } : {}),
       });
       this.stopHookRejectionsByMember.delete(`${job.swarmId}:${job.memberName}`);
       this.completedCount += 1;
     } catch (err) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        if (entry.abortReason === "shutdown") {
+          await this.releaseJobOnShutdown(job, jobClient);
+        }
+        return;
+      }
       const code = getHttpErrorCode(err);
       const message = err instanceof Error ? err.message : String(err);
       this.onLog(`job ${job.jobId} (@${job.memberName}) error: ${message}`);
@@ -549,7 +662,8 @@ export class SwarmPullWorker {
       if (code === "STOP_HOOK_REJECTED") {
         this.stopHookRejectionCount += 1;
         const key = `${job.swarmId}:${job.memberName}`;
-        const rejections = (this.stopHookRejectionsByMember.get(key) ?? 0) + 1;
+        const localPrev = this.stopHookRejectionsByMember.get(key) ?? 0;
+        const rejections = Math.max(localPrev, priorStopHookRejections) + 1;
         this.stopHookRejectionsByMember.set(key, rejections);
         try {
           if (rejections <= this.maxStopHookRetries) {

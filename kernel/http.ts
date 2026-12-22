@@ -162,6 +162,35 @@ function enforceStopHooksOrSend409(
   return true;
 }
 
+function parseOptionalSessionRef(raw: unknown): SessionRef | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isRecord(raw)) {
+    throw new ValidationError("Field 'sessionRef' must be null or an object.");
+  }
+  const profile = requireString(raw, "profile");
+  const sessionId = requireString(raw, "sessionId");
+  const sessionFile = optionalString(raw, "sessionFile");
+  return {
+    profile,
+    sessionId,
+    ...(sessionFile ? { sessionFile } : {}),
+  };
+}
+
+function parseOptionalFinalPost(
+  raw: unknown,
+): { body: string; channel?: string; mentions?: string[] } | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) {
+    throw new ValidationError("Field 'finalPost' must be an object.");
+  }
+  const body = requireString(raw, "body");
+  const channel = optionalString(raw, "channel");
+  const mentions = optionalStringArray(raw, "mentions");
+  return { body, channel, mentions };
+}
+
 function parseOptionalUsage(raw: unknown): TokenUsage | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isRecord(raw)) {
@@ -538,17 +567,18 @@ export async function startKernelHttpServer(
         const workerId = optionalString(body, "workerId");
         verifyJobAuth(req, found.turn, workerId);
         const summary = optionalString(body, "summary");
-        const sessionRef =
-          body.sessionRef === null
-            ? null
-            : isRecord(body.sessionRef)
-              ? (body.sessionRef as unknown as SessionRef)
-              : undefined;
+        const sessionRef = parseOptionalSessionRef(body.sessionRef);
         const usage = parseOptionalUsage(body.usage);
+        const finalPost = parseOptionalFinalPost(body.finalPost);
+        const completeSwarmSummary = optionalString(body, "completeSwarmSummary");
         const authoredDonePost = found.swarm.board.some(
           (p) => p.triggerTurnId === found.turn.turnId && isDoneClaimText(p.body),
         );
-        const claimsDone = authoredDonePost || Boolean(summary && isDoneClaimText(summary));
+        const claimsDone =
+          authoredDonePost ||
+          Boolean(completeSwarmSummary) ||
+          Boolean(finalPost && isDoneClaimText(finalPost.body)) ||
+          Boolean(summary && isDoneClaimText(summary));
         if (
           !enforceStopHooksOrSend409(res, {
             swarm: found.swarm,
@@ -559,16 +589,42 @@ export async function startKernelHttpServer(
         ) {
           return;
         }
-        const events = store.dispatch({
-          type: "CompleteTurn",
-          swarmId: found.swarm.swarmId,
-          turnId: found.turn.turnId,
-          memberName: found.turn.memberName,
-          summary,
-          sessionRef,
-          usage,
-        });
-        sendJson(res, 200, { ok: true, events });
+        const allEvents: LedgerEvent[] = [];
+        if (finalPost) {
+          allEvents.push(
+            ...store.dispatch({
+              type: "PostMessage",
+              swarmId: found.swarm.swarmId,
+              actor: found.member.name,
+              actorTurnId: found.turn.turnId,
+              body: finalPost.body,
+              channel: finalPost.channel,
+              explicitMentions: finalPost.mentions,
+            }),
+          );
+        }
+        if (completeSwarmSummary) {
+          allEvents.push(
+            ...store.dispatch({
+              type: "CompleteSwarm",
+              swarmId: found.swarm.swarmId,
+              actor: found.member.name,
+              summary: completeSwarmSummary,
+            }),
+          );
+        }
+        allEvents.push(
+          ...store.dispatch({
+            type: "CompleteTurn",
+            swarmId: found.swarm.swarmId,
+            turnId: found.turn.turnId,
+            memberName: found.turn.memberName,
+            summary,
+            sessionRef,
+            usage,
+          }),
+        );
+        sendJson(res, 200, { ok: true, events: allEvents });
         return;
       }
 
@@ -610,7 +666,30 @@ export async function startKernelHttpServer(
           limitedUntilMs,
           resetState,
         });
-        sendJson(res, 200, { ok: true, events });
+        const allEvents = events.slice();
+        const memberAfterFail = store.getState().swarms[found.swarm.swarmId]?.members[found.member.name];
+        if (
+          resetState === "stopped" &&
+          found.member.role !== "coordinator" &&
+          found.swarm.status === "active" &&
+          events.some((e) => e.type === "TurnFailed") &&
+          memberAfterFail?.state === "stopped"
+        ) {
+          const isStopHook = errorMsg.startsWith("STOP_HOOK_REJECTED");
+          const escalationBody = isStopHook
+            ? `@coordinator [STOP-HOOK ESCALATION] Member '${found.member.name}' stopped after failing Stop-Hook verification: ${errorMsg}. Please inspect, intervene, or discard/reassign.`
+            : `@coordinator [MEMBER FAILURE] Member '${found.member.name}' stopped after failing turn ${found.turn.turnId}${errorKind ? ` [${errorKind}]` : ""}: ${errorMsg}. Switch profile, retry, or reassign.`;
+          allEvents.push(
+            ...store.dispatch({
+              type: "PostMessage",
+              swarmId: found.swarm.swarmId,
+              actor: "kernel",
+              body: escalationBody,
+              kind: "system_notice",
+            }),
+          );
+        }
+        sendJson(res, 200, { ok: true, events: allEvents });
         return;
       }
 

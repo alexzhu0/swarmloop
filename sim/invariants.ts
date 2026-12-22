@@ -176,6 +176,10 @@ export function assertAllInvariants(
           0,
           `[${stepLabel}] Member ${member.name} has pendingCheckpointHandoff=true but sessionInputTokens=${member.sessionInputTokens}`,
         );
+        assert.ok(
+          (member.sessionRotationCount ?? 0) >= 1,
+          `[${stepLabel}] Member ${member.name} has pendingCheckpointHandoff=true but sessionRotationCount=${String(member.sessionRotationCount)}`,
+        );
       }
 
       const activeClaims = claimedTurnsByMember.get(member.name) ?? [];

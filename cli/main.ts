@@ -202,6 +202,15 @@ export async function runCli(argv: string[]): Promise<void> {
       if (!apiUrl) {
         throw new Error("Missing --api <url> (or SWARMLOOP_API_URL)");
       }
+      let parsedApi: URL;
+      try {
+        parsedApi = new URL(apiUrl);
+      } catch {
+        throw new Error(`Invalid --api URL: '${apiUrl}'`);
+      }
+      if (parsedApi.protocol !== "http:" && parsedApi.protocol !== "https:") {
+        throw new Error(`Unsupported --api URL protocol '${parsedApi.protocol}': expected http: or https:`);
+      }
       const stateDir =
         getStr(flags, "state-dir") ??
         process.env.SWARMLOOP_STATE_DIR ??
@@ -209,12 +218,16 @@ export async function runCli(argv: string[]): Promise<void> {
       const profilesFile = getStr(flags, "profiles");
       const registry = loadDefaultRegistry(stateDir, profilesFile);
 
-      const parseOptionalInt = (key: string): number | undefined => {
+      const parseOptionalInt = (key: string, minValue: number): number | undefined => {
         const raw = getStr(flags, key);
         if (raw === undefined) return undefined;
-        const n = Number.parseInt(raw, 10);
-        if (!Number.isFinite(n) || n < 0) {
+        const trimmed = raw.trim();
+        if (!/^\d+$/.test(trimmed)) {
           throw new Error(`Invalid integer value for --${key}: '${raw}'`);
+        }
+        const n = Number.parseInt(trimmed, 10);
+        if (!Number.isSafeInteger(n) || n < minValue) {
+          throw new Error(`Flag --${key} must be an integer >= ${minValue} (got '${raw}')`);
         }
         return n;
       };
@@ -227,10 +240,10 @@ export async function runCli(argv: string[]): Promise<void> {
         swarmId: getStr(flags, "swarm") ?? process.env.SWARMLOOP_SWARM_ID,
         memberName: getStr(flags, "member"),
         profiles: getArr(flags, "profiles-filter") ?? getArr(flags, "profile"),
-        maxConcurrentJobs: parseOptionalInt("concurrency"),
-        pollIntervalMs: parseOptionalInt("poll-ms"),
-        leaseMs: parseOptionalInt("lease-ms"),
-        heartbeatIntervalMs: parseOptionalInt("heartbeat-ms"),
+        maxConcurrentJobs: parseOptionalInt("concurrency", 1),
+        pollIntervalMs: parseOptionalInt("poll-ms", 1),
+        leaseMs: parseOptionalInt("lease-ms", 1),
+        heartbeatIntervalMs: parseOptionalInt("heartbeat-ms", 0),
         keepProcessAlive: true,
         onLog: (msg) => console.error(`[swarmloop-worker] ${msg}`),
       });
@@ -257,6 +270,15 @@ export async function runCli(argv: string[]): Promise<void> {
       const rootWorkspace = path.resolve(getStr(flags, "workspace") ?? process.cwd());
       const coordinatorProfile = getStr(flags, "coordinator") ?? "pi";
       const coordinatorModel = getStr(flags, "model");
+      const maxSessionTokensRaw = getStr(flags, "max-session-tokens");
+      let limits: { maxSessionInputTokens?: number } | undefined;
+      if (maxSessionTokensRaw !== undefined) {
+        const trimmed = maxSessionTokensRaw.trim();
+        if (!/^\d+$/.test(trimmed) || Number.parseInt(trimmed, 10) < 1) {
+          throw new Error(`Invalid --max-session-tokens value: '${maxSessionTokensRaw}'`);
+        }
+        limits = { maxSessionInputTokens: Number.parseInt(trimmed, 10) };
+      }
       const res = await client.createSwarm({
         swarmId: getStr(flags, "swarm"),
         title,
@@ -265,6 +287,7 @@ export async function runCli(argv: string[]): Promise<void> {
         coordinatorProfile,
         coordinatorModel,
         verifyCommand: getStr(flags, "verify-command"),
+        limits,
       });
       console.log(JSON.stringify({ swarmId: res.swarmId, title: res.swarm.title, status: res.swarm.status }, null, 2));
       return;
