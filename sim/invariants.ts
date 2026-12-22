@@ -600,7 +600,7 @@ export function assertDiskSnapshotReplayEquivalence(
         fs.writeFileSync(
           snapPath,
           JSON.stringify({
-            version: SNAPSHOT_VERSION + 99,
+            version: 0,
             snapshotSeq: 0,
             state: createInitialStoreState(),
             idempotencyKeys: [],

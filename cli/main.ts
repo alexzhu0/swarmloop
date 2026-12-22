@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadDefaultRegistry } from "../adapters/agents/registry.ts";
 import { DesktopChannel, type ChannelNotifier } from "../adapters/channels/desktop.ts";
 import { WebhookChannel, type WebhookTemplate } from "../adapters/channels/webhook.ts";
-import { startKernelHttpServer } from "../kernel/http.ts";
+import { isLoopbackHost, startKernelHttpServer } from "../kernel/http.ts";
 import { EventSourcedStore } from "../kernel/store.ts";
 import type { WorkspaceMode } from "../kernel/types.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
@@ -12,6 +14,7 @@ import { SwarmPullWorker } from "../worker/pull-worker.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
 import { parseSandboxMode } from "../workspace/sandbox.ts";
 import { runDemo } from "./demo.ts";
+import { formatDoctorReport, runDoctor } from "./doctor.ts";
 import { startMcpStdioServer } from "./mcp.ts";
 
 interface ParsedFlags {
@@ -83,8 +86,9 @@ function printHelp(): void {
   console.log(`swarmloop — Cross-Architecture Portable Multi-Agent Swarm Kernel
 
 Usage:
-  swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]
-  swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
+  swarmloop up [--host 127.0.0.1] [--port 7788] [--operator-token <tok>] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--sandbox auto|strict|off] [--snapshot-interval 100] [--no-supervisor] [--watchdog-ms 1000]
+  swarmloop worker --api <url> [--operator-token <tok>] [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--sandbox auto|strict|off] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
+  swarmloop doctor [--json]
   swarmloop demo
   swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh] [--max-session-tokens <N>] [--verify-command "<cmd>"]
   swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--owns "<glob>"] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
@@ -102,9 +106,42 @@ Usage:
 `);
 }
 
+export function loadOrCreateOperatorToken(stateDir: string): {
+  token: string;
+  tokenPath: string;
+  created: boolean;
+} {
+  const resolvedStateDir = path.resolve(stateDir);
+  const tokenPath = path.join(resolvedStateDir, "operator.token");
+  if (fs.existsSync(tokenPath)) {
+    const existing = fs.readFileSync(tokenPath, "utf8").trim();
+    if (existing.length > 0) {
+      try {
+        fs.chmodSync(tokenPath, 0o600);
+      } catch {
+        // best-effort permission tightening
+      }
+      return { token: existing, tokenPath, created: false };
+    }
+  }
+  fs.mkdirSync(resolvedStateDir, { recursive: true });
+  const token = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(tokenPath, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(tokenPath, 0o600);
+  } catch {
+    // best-effort permission tightening
+  }
+  return { token, tokenPath, created: true };
+}
+
 function makeClient(flags: ParsedFlags["flags"]): SwarmHttpClient {
   const apiUrl = getStr(flags, "api") ?? process.env.SWARMLOOP_API_URL ?? "http://127.0.0.1:7788";
-  const token = getStr(flags, "token") ?? process.env.SWARMLOOP_TOKEN;
+  const token =
+    getStr(flags, "token") ??
+    getStr(flags, "operator-token") ??
+    process.env.SWARMLOOP_TOKEN ??
+    process.env.SWARMLOOP_OPERATOR_TOKEN;
   return new SwarmHttpClient({ apiUrl, token });
 }
 
@@ -119,6 +156,19 @@ export async function runCli(argv: string[]): Promise<void> {
   const { flags, positionals } = parsed;
 
   switch (cmd) {
+    case "doctor": {
+      const report = runDoctor();
+      if (flags.json === true) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      if (!report.ok) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     case "demo": {
       await runDemo();
       return;
@@ -127,7 +177,11 @@ export async function runCli(argv: string[]): Promise<void> {
     case "mcp": {
       startMcpStdioServer({
         apiUrl: getStr(flags, "api"),
-        token: getStr(flags, "token"),
+        token:
+          getStr(flags, "token") ??
+          getStr(flags, "operator-token") ??
+          process.env.SWARMLOOP_TOKEN ??
+          process.env.SWARMLOOP_OPERATOR_TOKEN,
         swarmId: getStr(flags, "swarm"),
       });
       return;
@@ -142,6 +196,9 @@ export async function runCli(argv: string[]): Promise<void> {
         path.join(os.homedir(), ".swarmloop");
       const profilesFile = getStr(flags, "profiles");
       const defaultCoordinator = getStr(flags, "coordinator") ?? "pi";
+      if (flags["operator-token"] === true) {
+        throw new Error("Missing value for --operator-token.");
+      }
       if (flags.sandbox === true) {
         throw new Error("Missing value for --sandbox (expected off, auto, or strict).");
       }
@@ -189,10 +246,24 @@ export async function runCli(argv: string[]): Promise<void> {
         channels.push(new WebhookChannel({ url: webhookUrl, template }));
       }
 
+      const explicitOperatorToken = (
+        getStr(flags, "operator-token") ?? process.env.SWARMLOOP_OPERATOR_TOKEN
+      )?.trim();
+      let operatorToken: string | undefined;
+      let operatorTokenPath: string | undefined;
+      if (explicitOperatorToken) {
+        operatorToken = explicitOperatorToken;
+      } else if (!isLoopbackHost(host)) {
+        const persisted = loadOrCreateOperatorToken(stateDir);
+        operatorToken = persisted.token;
+        operatorTokenPath = persisted.tokenPath;
+      }
+
       const server = await startKernelHttpServer({
         store,
         host,
         port,
+        operatorToken,
         defaultCoordinatorProfile: defaultCoordinator,
         listProfiles: () =>
           registry.list().map((p) => ({
@@ -217,6 +288,13 @@ export async function runCli(argv: string[]): Promise<void> {
       supervisor?.start();
 
       console.log(`Swarmloop kernel + dashboard running at ${server.url}`);
+      if (operatorToken) {
+        const authenticatedUrl = `${server.url}/?token=${encodeURIComponent(operatorToken)}`;
+        console.log(`Dashboard URL: ${authenticatedUrl}`);
+        console.log(
+          `Operator auth: enabled${operatorTokenPath ? ` (token file: ${operatorTokenPath})` : " (explicit token)"}`,
+        );
+      }
       console.log(`State ledger : ${store.ledgerPath}`);
       console.log(`Profiles     : ${registry.list().map((p) => p.id).join(", ")}`);
       console.log(`Sandbox mode : ${sandboxMode}`);
@@ -283,8 +361,19 @@ export async function runCli(argv: string[]): Promise<void> {
         "auto",
       );
 
+      if (flags["operator-token"] === true) {
+        throw new Error("Missing value for --operator-token.");
+      }
+      const workerToken = (
+        getStr(flags, "operator-token") ??
+        getStr(flags, "token") ??
+        process.env.SWARMLOOP_OPERATOR_TOKEN ??
+        process.env.SWARMLOOP_TOKEN
+      )?.trim();
+
       const worker = new SwarmPullWorker({
         apiUrl,
+        token: workerToken || undefined,
         registry,
         workerId: getStr(flags, "worker-id"),
         stateDir,

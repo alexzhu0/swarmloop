@@ -13,8 +13,22 @@ import {
 
 export type LedgerListener = (events: LedgerEvent[], state: StoreState) => void;
 
-export const SNAPSHOT_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
+export const SNAPSHOT_VERSION = CURRENT_SCHEMA_VERSION;
 export const DEFAULT_SNAPSHOT_INTERVAL_EVENTS = 100;
+
+export class SchemaVersionError extends Error {
+  readonly code = "SCHEMA_VERSION_UNSUPPORTED";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SchemaVersionError";
+  }
+}
+
+export interface SchemaMetadata {
+  schemaVersion: number;
+}
 
 export interface StoreSnapshot {
   version: number;
@@ -75,14 +89,25 @@ function parseLedgerEventLine(trimmed: string, lineNumber: number): LedgerEvent 
   return parsed;
 }
 
-function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } | { ok: false; reason: string } {
+function validateSnapshot(
+  raw: unknown,
+):
+  | { ok: true; snapshot: StoreSnapshot; migratedFromVersion?: number }
+  | { ok: false; reason: string; unsupportedFutureVersion?: number } {
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "snapshot root is not a JSON object" };
   }
-  if (raw.version !== SNAPSHOT_VERSION) {
+  if (typeof raw.version === "number" && Number.isFinite(raw.version) && raw.version > CURRENT_SCHEMA_VERSION) {
     return {
       ok: false,
-      reason: `unsupported snapshot version '${String(raw.version)}' (expected ${SNAPSHOT_VERSION})`,
+      unsupportedFutureVersion: raw.version,
+      reason: `SCHEMA_VERSION_UNSUPPORTED: snapshot version ${raw.version} is newer than supported version ${CURRENT_SCHEMA_VERSION}`,
+    };
+  }
+  if (raw.version !== 1 && raw.version !== CURRENT_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      reason: `unsupported snapshot version '${String(raw.version)}' (expected 1 or ${CURRENT_SCHEMA_VERSION})`,
     };
   }
   if (typeof raw.snapshotSeq !== "number" || !Number.isInteger(raw.snapshotSeq) || raw.snapshotSeq < 0) {
@@ -140,10 +165,12 @@ function validateSnapshot(raw: unknown): { ok: true; snapshot: StoreSnapshot } |
   if (!Array.isArray(raw.idempotencyKeys) || !raw.idempotencyKeys.every((k) => typeof k === "string")) {
     return { ok: false, reason: "snapshot idempotencyKeys must be an array of strings" };
   }
+  const migratedFromVersion = raw.version < CURRENT_SCHEMA_VERSION ? raw.version : undefined;
   return {
     ok: true,
+    ...(migratedFromVersion !== undefined ? { migratedFromVersion } : {}),
     snapshot: {
-      version: raw.version,
+      version: CURRENT_SCHEMA_VERSION,
       snapshotSeq: raw.snapshotSeq,
       state: raw.state as unknown as StoreState,
       idempotencyKeys: raw.idempotencyKeys.slice(),
@@ -155,7 +182,9 @@ export class EventSourcedStore {
   readonly stateDir: string;
   readonly ledgerPath: string;
   readonly snapshotPath: string;
+  readonly schemaPath: string;
   readonly snapshotIntervalEvents: number;
+  private schemaVersion: number;
   private state: StoreState;
   private events: LedgerEvent[];
   private eventsHydratedFromStart: boolean;
@@ -170,11 +199,13 @@ export class EventSourcedStore {
     this.stateDir = path.resolve(stateDir);
     this.ledgerPath = path.join(this.stateDir, "ledger.jsonl");
     this.snapshotPath = path.join(this.stateDir, "snapshot.json");
+    this.schemaPath = path.join(this.stateDir, "schema.json");
     const rawInterval = options?.snapshotIntervalEvents;
     this.snapshotIntervalEvents =
       typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval >= 0
         ? Math.floor(rawInterval)
         : DEFAULT_SNAPSHOT_INTERVAL_EVENTS;
+    this.schemaVersion = CURRENT_SCHEMA_VERSION;
     this.state = createInitialStoreState();
     this.events = [];
     this.eventsHydratedFromStart = true;
@@ -191,6 +222,82 @@ export class EventSourcedStore {
 
     fs.mkdirSync(this.stateDir, { recursive: true });
     this.loadFromDisk();
+  }
+
+  private writeAtomicJsonFile(targetPath: string, tmpPrefix: string, data: unknown): void {
+    const payload = JSON.stringify(data);
+    const tmpPath = path.join(
+      this.stateDir,
+      `.${tmpPrefix}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+    );
+
+    try {
+      const fd = fs.openSync(tmpPath, "w");
+      try {
+        fs.writeSync(fd, payload, null, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpPath, targetPath);
+      try {
+        const dirFd = fs.openSync(this.stateDir, "r");
+        try {
+          fs.fsyncSync(dirFd);
+        } finally {
+          fs.closeSync(dirFd);
+        }
+      } catch {
+        // Directory fsync is best-effort on filesystems/platforms that disallow it
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  private validateOnDiskSchemaFile(): { needsWrite: boolean } {
+    if (!fs.existsSync(this.schemaPath)) {
+      return { needsWrite: true };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(this.schemaPath, "utf8")) as unknown;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Corrupted schema.json: ${msg}`);
+    }
+    if (
+      !isPlainObject(parsed) ||
+      typeof parsed.schemaVersion !== "number" ||
+      !Number.isInteger(parsed.schemaVersion) ||
+      parsed.schemaVersion < 1
+    ) {
+      throw new Error("Corrupted schema.json: schemaVersion must be a positive integer");
+    }
+    if (parsed.schemaVersion > CURRENT_SCHEMA_VERSION) {
+      throw new SchemaVersionError(
+        `SCHEMA_VERSION_UNSUPPORTED: state directory schemaVersion ${parsed.schemaVersion} exceeds supported version ${CURRENT_SCHEMA_VERSION}`,
+      );
+    }
+    return { needsWrite: parsed.schemaVersion < CURRENT_SCHEMA_VERSION };
+  }
+
+  private persistSchemaVersion(): void {
+    this.schemaVersion = CURRENT_SCHEMA_VERSION;
+    this.writeAtomicJsonFile(this.schemaPath, "schema.json", {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+    } satisfies SchemaMetadata);
+  }
+
+  getSchemaVersion(): number {
+    return this.schemaVersion;
   }
 
   private readLedgerForBoot(): LedgerBootRead {
@@ -275,10 +382,14 @@ export class EventSourcedStore {
   }
 
   private loadFromDisk(): void {
+    const schemaCheck = this.validateOnDiskSchemaFile();
     const ledger = this.readLedgerForBoot();
 
     if (!fs.existsSync(this.snapshotPath)) {
       this.replayFullLedger(undefined, ledger);
+      if (schemaCheck.needsWrite) {
+        this.persistSchemaVersion();
+      }
       return;
     }
 
@@ -288,13 +399,25 @@ export class EventSourcedStore {
       const parsed = JSON.parse(rawSnap) as unknown;
       const validated = validateSnapshot(parsed);
       if (!validated.ok) {
+        if (validated.unsupportedFutureVersion !== undefined) {
+          throw new SchemaVersionError(validated.reason);
+        }
         this.replayFullLedger(`invalid snapshot.json: ${validated.reason}`, ledger);
+        if (schemaCheck.needsWrite) {
+          this.persistSchemaVersion();
+        }
         return;
       }
       snapshot = validated.snapshot;
     } catch (err) {
+      if (err instanceof SchemaVersionError) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.replayFullLedger(`failed to read/parse snapshot.json: ${msg}`, ledger);
+      if (schemaCheck.needsWrite) {
+        this.persistSchemaVersion();
+      }
       return;
     }
 
@@ -328,6 +451,9 @@ export class EventSourcedStore {
             `snapshotSeq ${snapshot.snapshotSeq} inconsistent with tail event seq ${event.seq} (expected ${this.state.lastSeq + 1})`,
             ledger,
           );
+          if (schemaCheck.needsWrite) {
+            this.persistSchemaVersion();
+          }
           return;
         }
         this.events.push(event);
@@ -339,6 +465,9 @@ export class EventSourcedStore {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.replayFullLedger(`tail evolve failed on seq ${event.seq} from snapshot: ${msg}`, ledger);
+          if (schemaCheck.needsWrite) {
+            this.persistSchemaVersion();
+          }
           return;
         }
         tailReplayed += 1;
@@ -350,11 +479,18 @@ export class EventSourcedStore {
         `snapshotSeq ${snapshot.snapshotSeq} exceeds ledger max seq ${maxLedgerSeq}`,
         ledger,
       );
+      if (schemaCheck.needsWrite) {
+        this.persistSchemaVersion();
+      }
       return;
     }
 
     if (ledger.truncateToBytes !== null) {
       this.truncateLedgerSync(ledger.truncateToBytes);
+    }
+
+    if (schemaCheck.needsWrite) {
+      this.persistSchemaVersion();
     }
 
     this.eventsSinceSnapshot = tailReplayed;
@@ -399,42 +535,7 @@ export class EventSourcedStore {
       state: this.state,
       idempotencyKeys: Array.from(this.idempotencyIndex),
     };
-    const payload = JSON.stringify(snapshot);
-    const tmpPath = path.join(
-      this.stateDir,
-      `.snapshot.json.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
-    );
-
-    try {
-      const fd = fs.openSync(tmpPath, "w");
-      try {
-        fs.writeSync(fd, payload, null, "utf8");
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      fs.renameSync(tmpPath, this.snapshotPath);
-      try {
-        const dirFd = fs.openSync(this.stateDir, "r");
-        try {
-          fs.fsyncSync(dirFd);
-        } finally {
-          fs.closeSync(dirFd);
-        }
-      } catch {
-        // Directory fsync is best-effort on filesystems/platforms that disallow it
-      }
-    } catch (err) {
-      try {
-        if (fs.existsSync(tmpPath)) {
-          fs.unlinkSync(tmpPath);
-        }
-      } catch {
-        // ignore cleanup failure
-      }
-      throw err;
-    }
-
+    this.writeAtomicJsonFile(this.snapshotPath, "snapshot.json", snapshot);
     this.lastSnapshotSeq = snapshot.snapshotSeq;
     this.eventsSinceSnapshot = 0;
     return snapshot;

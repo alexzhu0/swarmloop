@@ -11,6 +11,7 @@
     "swarmloop": "./bin/swarmloop.ts"
   },
   "scripts": {
+    "typecheck": "node scripts/typecheck.ts",
     "test": "node --test tests/*.test.ts",
     "test:live": "node scripts/verify-live-swarm.ts",
     "sim": "node sim/run.ts",

@@ -1251,10 +1251,10 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       assert.ok(statsCorruptJson.fallbackReason);
       assert.equal(storeCorruptJson.getState().lastSeq, 6);
 
-      // Fallback #2: bad version or mismatched lastSeq -> full ledger replay
+      // Fallback #2: invalid non-positive version or mismatched lastSeq -> full ledger replay
       fs.writeFileSync(
         store1.snapshotPath,
-        JSON.stringify({ version: 999, snapshotSeq: 6, state: store1.getState(), idempotencyKeys: [] }),
+        JSON.stringify({ version: 0, snapshotSeq: 6, state: store1.getState(), idempotencyKeys: [] }),
         "utf8",
       );
       const storeBadVer = new EventSourcedStore(tmpDir);

@@ -17,6 +17,7 @@ import type {
 export interface SwarmClientOptions {
   apiUrl: string;
   token?: string;
+  operatorToken?: string;
 }
 
 export interface WaitBoardOptions {
@@ -87,7 +88,7 @@ export class SwarmHttpClient {
 
   constructor(options: SwarmClientOptions) {
     this.apiUrl = options.apiUrl.replace(/\/+$/, "");
-    this.token = options.token;
+    this.token = options.token ?? options.operatorToken;
   }
 
   private async request<T>(method: string, urlPath: string, body?: unknown): Promise<T> {

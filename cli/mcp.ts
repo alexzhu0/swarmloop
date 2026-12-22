@@ -476,14 +476,15 @@ export function startMcpStdioServer(options?: {
   output?: NodeJS.WritableStream;
 }): void {
   const apiUrl = options?.apiUrl ?? process.env.SWARMLOOP_API_URL ?? "http://127.0.0.1:7788";
-  const token = options?.token ?? process.env.SWARMLOOP_TOKEN;
+  const token =
+    options?.token ?? process.env.SWARMLOOP_TOKEN ?? process.env.SWARMLOOP_OPERATOR_TOKEN;
   const ctx: McpRuntimeContext = {
     client: new SwarmHttpClient({ apiUrl, token }),
     defaultSwarmId: options?.swarmId ?? process.env.SWARMLOOP_SWARM_ID,
   };
 
-  const input = options?.input ?? process.stdin;
-  const output = options?.output ?? process.stdout;
+  const input: NodeJS.ReadableStream = options?.input ?? process.stdin;
+  const output: NodeJS.WritableStream = options?.output ?? process.stdout;
   let buffer = Buffer.alloc(0);
   let framing: "unknown" | "jsonl" | "content-length" = "unknown";
 

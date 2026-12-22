@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24+
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install bubblewrap (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+
+      - name: Install sandboxed TypeScript toolchain
+        run: |
+          mkdir -p /tmp/swarmloop-tools
+          npm install --prefix /tmp/swarmloop-tools typescript @types/node
+
+      - name: Static typecheck (tsc --noEmit)
+        env:
+          SWARMLOOP_TOOLS_DIR: /tmp/swarmloop-tools
+        run: npm run typecheck
+
+      - name: Run test suite
+        env:
+          SWARMLOOP_TOOLS_DIR: /tmp/swarmloop-tools
+        run: npm test
+
+      - name: Run deterministic simulation stress suite
+        env:
+          SWARMLOOP_TOOLS_DIR: /tmp/swarmloop-tools
+        run: npm run sim:stress
+
+      - name: Run swarmloop doctor
+        env:
+          SWARMLOOP_TOOLS_DIR: /tmp/swarmloop-tools
+        run: node bin/swarmloop.ts doctor

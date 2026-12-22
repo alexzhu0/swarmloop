@@ -57,11 +57,49 @@ export interface KernelHttpOptions {
   store: EventSourcedStore;
   host?: string;
   port?: number;
+  operatorToken?: string;
   defaultCoordinatorProfile?: string;
   listProfiles?: () => ProfileSummary[];
   renderDashboard?: () => string;
   maxStreamEventsPerSwarm?: number;
   watchdogIntervalMs?: number;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "localhost" ||
+    normalized === "::ffff:127.0.0.1"
+  ) {
+    return true;
+  }
+  const ipv4Match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (ipv4Match) {
+    return ipv4Match.slice(1).every((part) => Number.parseInt(part, 10) <= 255);
+  }
+  return false;
+}
+
+function extractBearerToken(req: IncomingMessage): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+    return undefined;
+  }
+  const raw = authHeader.slice("Bearer ".length).trim();
+  return raw.length > 0 ? raw : undefined;
+}
+
+function isValidOperatorToken(provided: string | undefined, expected: string): boolean {
+  if (!provided) return false;
+  const providedDigest = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const expectedDigest = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+function formatHttpHostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
 export interface RunningKernelServer {
@@ -377,8 +415,72 @@ export async function startKernelHttpServer(
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 7788;
   const store = options.store;
+  const operatorToken = options.operatorToken?.trim() || undefined;
   const sseClients = new Set<ServerResponse>();
   const waitCleanups = new Set<() => void>();
+
+  const sendUnauthorized = (res: ServerResponse, message = "Missing or invalid bearer token."): void => {
+    res.setHeader("www-authenticate", 'Bearer realm="swarmloop"');
+    sendError(res, 401, "UNAUTHORIZED", message);
+  };
+
+  const requireOperatorAuth = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    queryUrl?: URL,
+  ): boolean => {
+    if (!operatorToken) return true;
+    const bearer = extractBearerToken(req);
+    if (isValidOperatorToken(bearer, operatorToken)) {
+      return true;
+    }
+    if (queryUrl) {
+      const queryTok = queryUrl.searchParams.get("token")?.trim() || undefined;
+      if (isValidOperatorToken(queryTok, operatorToken)) {
+        return true;
+      }
+    }
+    sendUnauthorized(res);
+    return false;
+  };
+
+  const authenticateJobRequest = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    jobId: string,
+    bodyWorkerId?: string,
+  ): ReturnType<typeof findClaimedTurnById> | null => {
+    if (!operatorToken) {
+      const found = findClaimedTurnById(store.getState(), jobId);
+      if (!found) {
+        sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
+        return null;
+      }
+      verifyJobAuth(req, found.turn, bodyWorkerId);
+      return found;
+    }
+
+    const bearer = extractBearerToken(req);
+    if (!bearer) {
+      sendUnauthorized(res);
+      return null;
+    }
+    const isOperator = isValidOperatorToken(bearer, operatorToken);
+    const found = findClaimedTurnById(store.getState(), jobId);
+    if (!found) {
+      if (isOperator) {
+        sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
+      } else {
+        sendUnauthorized(res);
+      }
+      return null;
+    }
+    if (isOperator || hashTurnToken(bearer) === found.turn.turnTokenHash) {
+      return found;
+    }
+    sendUnauthorized(res);
+    return null;
+  };
   const maxStreamEventsPerSwarm =
     typeof options.maxStreamEventsPerSwarm === "number" &&
     Number.isFinite(options.maxStreamEventsPerSwarm) &&
@@ -480,7 +582,7 @@ export async function startKernelHttpServer(
   const server = http.createServer(async (req, res) => {
     try {
       const method = req.method ?? "GET";
-      const parsedUrl = new URL(req.url ?? "/", `http://${host}:${port}`);
+      const parsedUrl = new URL(req.url ?? "/", `http://${formatHttpHostForUrl(host)}:${port}`);
       const pathname = parsedUrl.pathname;
 
       if (method === "GET" && pathname === "/") {
@@ -505,11 +607,13 @@ export async function startKernelHttpServer(
       }
 
       if (method === "GET" && pathname === "/v1/state") {
+        if (!requireOperatorAuth(req, res)) return;
         sendJson(res, 200, store.getState());
         return;
       }
 
       if (method === "GET" && pathname === "/v1/profiles") {
+        if (!requireOperatorAuth(req, res)) return;
         sendJson(res, 200, {
           profiles: options.listProfiles?.() ?? [],
         });
@@ -517,6 +621,7 @@ export async function startKernelHttpServer(
       }
 
       if (method === "GET" && pathname === "/v1/events/stream") {
+        if (!requireOperatorAuth(req, res, parsedUrl)) return;
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
@@ -536,6 +641,7 @@ export async function startKernelHttpServer(
       }
 
       if (method === "POST" && pathname === "/v1/swarms") {
+        if (!requireOperatorAuth(req, res)) return;
         const body = await readJsonBody(req);
         const swarmId =
           optionalString(body, "swarmId") ?? `swm-${crypto.randomBytes(3).toString("hex")}`;
@@ -576,6 +682,7 @@ export async function startKernelHttpServer(
       }
 
       if (method === "POST" && pathname === "/v1/jobs/claim") {
+        if (!requireOperatorAuth(req, res)) return;
         const body = await readJsonBody(req);
         const workerId = optionalString(body, "workerId");
         const filterSwarmId = optionalString(body, "swarmId");
@@ -678,13 +785,9 @@ export async function startKernelHttpServer(
       if (method === "POST" && jobHeartbeatMatch) {
         const jobId = decodeURIComponent(jobHeartbeatMatch[1]);
         const body = await readJsonBody(req);
-        const found = findClaimedTurnById(store.getState(), jobId);
-        if (!found) {
-          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
-          return;
-        }
         const workerId = optionalString(body, "workerId");
-        verifyJobAuth(req, found.turn, workerId);
+        const found = authenticateJobRequest(req, res, jobId, workerId);
+        if (!found) return;
         const requestedLeaseMs = optionalPositiveInt(body, "leaseMs") ?? 60_000;
         const leaseMs = Math.min(600_000, Math.max(1_000, requestedLeaseMs));
         const events = store.dispatch({
@@ -710,13 +813,9 @@ export async function startKernelHttpServer(
       if (method === "POST" && jobStreamMatch) {
         const jobId = decodeURIComponent(jobStreamMatch[1]);
         const body = await readJsonBody(req);
-        const found = findClaimedTurnById(store.getState(), jobId);
-        if (!found) {
-          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
-          return;
-        }
         const workerId = optionalString(body, "workerId");
-        verifyJobAuth(req, found.turn, workerId);
+        const found = authenticateJobRequest(req, res, jobId, workerId);
+        if (!found) return;
         const chunks = parseStreamPayload(body);
         const { emitted, latestStreamSeq } = appendTurnStreamEvents(
           found.swarm.swarmId,
@@ -737,13 +836,9 @@ export async function startKernelHttpServer(
       if (method === "POST" && jobCompleteMatch) {
         const jobId = decodeURIComponent(jobCompleteMatch[1]);
         const body = await readJsonBody(req);
-        const found = findClaimedTurnById(store.getState(), jobId);
-        if (!found) {
-          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
-          return;
-        }
         const workerId = optionalString(body, "workerId");
-        verifyJobAuth(req, found.turn, workerId);
+        const found = authenticateJobRequest(req, res, jobId, workerId);
+        if (!found) return;
         const summary = optionalString(body, "summary");
         const sessionRef = parseOptionalSessionRef(body.sessionRef);
         const usage = parseOptionalUsage(body.usage);
@@ -810,13 +905,9 @@ export async function startKernelHttpServer(
       if (method === "POST" && jobFailMatch) {
         const jobId = decodeURIComponent(jobFailMatch[1]);
         const body = await readJsonBody(req);
-        const found = findClaimedTurnById(store.getState(), jobId);
-        if (!found) {
-          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
-          return;
-        }
         const workerId = optionalString(body, "workerId");
-        verifyJobAuth(req, found.turn, workerId);
+        const found = authenticateJobRequest(req, res, jobId, workerId);
+        if (!found) return;
         const errorMsg = requireString(body, "error");
         const rawKind = optionalString(body, "errorKind");
         const errorKind: TurnErrorKind | undefined =
@@ -875,6 +966,23 @@ export async function startKernelHttpServer(
       if (method === "GET" && swarmMatch) {
         const swarmId = decodeURIComponent(swarmMatch[1]);
         const swarm = store.getState().swarms[swarmId];
+        if (operatorToken) {
+          const bearer = extractBearerToken(req);
+          if (!bearer) {
+            sendUnauthorized(res);
+            return;
+          }
+          const isOperator = isValidOperatorToken(bearer, operatorToken);
+          if (!isOperator) {
+            const turnMatch = swarm
+              ? getMemberByTurnTokenHash(swarm, hashTurnToken(bearer))
+              : null;
+            if (!turnMatch) {
+              sendUnauthorized(res);
+              return;
+            }
+          }
+        }
         if (!swarm) {
           sendError(res, 404, "SWARM_NOT_FOUND", `Swarm '${swarmId}' not found.`);
           return;
@@ -885,6 +993,7 @@ export async function startKernelHttpServer(
 
       const streamsMatch = /^\/v1\/swarms\/([^/]+)\/streams$/.exec(pathname);
       if (method === "GET" && streamsMatch) {
+        if (!requireOperatorAuth(req, res)) return;
         const swarmId = decodeURIComponent(streamsMatch[1]);
         const swarm = store.getState().swarms[swarmId];
         if (!swarm) {
@@ -938,6 +1047,24 @@ export async function startKernelHttpServer(
       if (method === "GET" && waitMatch) {
         const swarmId = decodeURIComponent(waitMatch[1]);
         const swarm = store.getState().swarms[swarmId];
+        let turnAuthActor: string | undefined;
+        if (operatorToken) {
+          const bearer = extractBearerToken(req);
+          if (!bearer) {
+            sendUnauthorized(res);
+            return;
+          }
+          if (!isValidOperatorToken(bearer, operatorToken)) {
+            const turnMatch = swarm
+              ? getMemberByTurnTokenHash(swarm, hashTurnToken(bearer))
+              : null;
+            if (!turnMatch) {
+              sendUnauthorized(res);
+              return;
+            }
+            turnAuthActor = turnMatch.member.name;
+          }
+        }
         if (!swarm) {
           sendError(res, 404, "SWARM_NOT_FOUND", `Swarm '${swarmId}' not found.`);
           return;
@@ -949,8 +1076,8 @@ export async function startKernelHttpServer(
           throw new ValidationError("Query parameter 'since' must be a non-negative integer.");
         }
 
-        let memberName = parsedUrl.searchParams.get("member")?.trim() || undefined;
-        if (!memberName) {
+        let memberName = parsedUrl.searchParams.get("member")?.trim() || turnAuthActor || undefined;
+        if (!memberName && !operatorToken) {
           const authHeader = req.headers.authorization;
           if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
             const auth = resolveActorFromRequest(req, swarm);
@@ -1096,6 +1223,7 @@ export async function startKernelHttpServer(
 
       const whyMatch = /^\/v1\/swarms\/([^/]+)\/why$/.exec(pathname);
       if (method === "GET" && whyMatch) {
+        if (!requireOperatorAuth(req, res)) return;
         const swarmId = decodeURIComponent(whyMatch[1]);
         const swarm = store.getState().swarms[swarmId];
         if (!swarm) {
@@ -1112,6 +1240,7 @@ export async function startKernelHttpServer(
 
       const diffMatch = /^\/v1\/swarms\/([^/]+)\/workspaces\/([^/]+)\/diff$/.exec(pathname);
       if (method === "GET" && diffMatch) {
+        if (!requireOperatorAuth(req, res)) return;
         const swarmId = decodeURIComponent(diffMatch[1]);
         const memberName = decodeURIComponent(diffMatch[2]);
         const swarm = store.getState().swarms[swarmId];
@@ -1134,6 +1263,28 @@ export async function startKernelHttpServer(
       if (method === "POST" && actionMatch) {
         const swarmId = decodeURIComponent(actionMatch[1]);
         const swarm = store.getState().swarms[swarmId];
+        let preAuth: { actor?: string; turnId?: string; isTurnAuthenticated: boolean } | undefined;
+        if (operatorToken) {
+          const bearer = extractBearerToken(req);
+          if (!bearer) {
+            sendUnauthorized(res);
+            return;
+          }
+          if (isValidOperatorToken(bearer, operatorToken)) {
+            preAuth = { isTurnAuthenticated: false };
+          } else {
+            const match = swarm ? getMemberByTurnTokenHash(swarm, hashTurnToken(bearer)) : null;
+            if (!match) {
+              sendUnauthorized(res);
+              return;
+            }
+            preAuth = {
+              actor: match.member.name,
+              turnId: match.turn.turnId,
+              isTurnAuthenticated: true,
+            };
+          }
+        }
         if (!swarm) {
           sendError(res, 404, "SWARM_NOT_FOUND", `Swarm '${swarmId}' not found.`);
           return;
@@ -1142,7 +1293,15 @@ export async function startKernelHttpServer(
         const body = await readJsonBody(req);
         const action = requireString(body, "action");
         const idempotencyKey = optionalString(body, "idempotencyKey");
-        const auth = resolveActorFromRequest(req, swarm, optionalString(body, "actor"));
+        const auth = preAuth
+          ? {
+              actor: preAuth.isTurnAuthenticated
+                ? preAuth.actor!
+                : (optionalString(body, "actor") ?? "human"),
+              turnId: preAuth.turnId,
+              isTurnAuthenticated: preAuth.isTurnAuthenticated,
+            }
+          : resolveActorFromRequest(req, swarm, optionalString(body, "actor"));
 
         switch (action) {
           case "add": {
@@ -1720,7 +1879,7 @@ export async function startKernelHttpServer(
 
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const url = `http://${host}:${actualPort}`;
+  const url = `http://${formatHttpHostForUrl(host)}:${actualPort}`;
 
   return {
     server,

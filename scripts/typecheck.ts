@@ -1,0 +1,184 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_FILE = fileURLToPath(import.meta.url);
+const DEFAULT_REPO_ROOT = path.resolve(path.dirname(SCRIPT_FILE), "..");
+
+export type TscResolutionSource =
+  | "local_node_modules"
+  | "sibling_tools"
+  | "env_tools_dir"
+  | "path"
+  | "missing";
+
+export interface TscResolution {
+  found: boolean;
+  tscPath: string | null;
+  typeRoots: string | null;
+  source: TscResolutionSource;
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasNodeTypesDir(typesDir: string): boolean {
+  try {
+    return fs.statSync(path.join(typesDir, "node")).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function findBinaryOnPath(binaryName: string, pathEnv: string): string | null {
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, binaryName);
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveTscToolchain(options?: {
+  repoRoot?: string;
+  toolsDir?: string;
+  pathEnv?: string;
+}): TscResolution {
+  const repoRoot = path.resolve(options?.repoRoot ?? DEFAULT_REPO_ROOT);
+  const envToolsDir = (options?.toolsDir ?? process.env.SWARMLOOP_TOOLS_DIR)?.trim() || undefined;
+  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+  const binName = process.platform === "win32" ? "tsc.cmd" : "tsc";
+
+  const localPrefix = repoRoot;
+  const siblingToolsPrefix = path.resolve(repoRoot, "../.tools");
+  const repoToolsPrefix = path.resolve(repoRoot, ".tools");
+
+  const typeRootCandidates: string[] = [
+    path.join(localPrefix, "node_modules", "@types"),
+    path.join(siblingToolsPrefix, "node_modules", "@types"),
+    path.join(repoToolsPrefix, "node_modules", "@types"),
+  ];
+  if (envToolsDir) {
+    typeRootCandidates.push(path.join(path.resolve(envToolsDir), "node_modules", "@types"));
+  }
+
+  const resolveTypesForPrefix = (preferredPrefix?: string): string | null => {
+    const ordered: string[] = [];
+    if (preferredPrefix) {
+      ordered.push(path.join(preferredPrefix, "node_modules", "@types"));
+    }
+    for (const cand of typeRootCandidates) {
+      if (!ordered.includes(cand)) ordered.push(cand);
+    }
+    for (const cand of ordered) {
+      if (hasNodeTypesDir(cand)) {
+        return cand;
+      }
+    }
+    return null;
+  };
+
+  // (a) ./node_modules/.bin/tsc
+  const localTsc = path.join(localPrefix, "node_modules", ".bin", binName);
+  if (isExecutableFile(localTsc)) {
+    return {
+      found: true,
+      tscPath: localTsc,
+      typeRoots: resolveTypesForPrefix(localPrefix),
+      source: "local_node_modules",
+    };
+  }
+
+  // (b) ../.tools/node_modules/.bin/tsc (or ./.tools/node_modules/.bin/tsc)
+  for (const prefix of [siblingToolsPrefix, repoToolsPrefix]) {
+    const candidate = path.join(prefix, "node_modules", ".bin", binName);
+    if (isExecutableFile(candidate)) {
+      return {
+        found: true,
+        tscPath: candidate,
+        typeRoots: resolveTypesForPrefix(prefix),
+        source: "sibling_tools",
+      };
+    }
+  }
+
+  // (c) SWARMLOOP_TOOLS_DIR/node_modules/.bin/tsc
+  if (envToolsDir) {
+    const resolvedEnvDir = path.resolve(envToolsDir);
+    const envTsc = path.join(resolvedEnvDir, "node_modules", ".bin", binName);
+    if (isExecutableFile(envTsc)) {
+      return {
+        found: true,
+        tscPath: envTsc,
+        typeRoots: resolveTypesForPrefix(resolvedEnvDir),
+        source: "env_tools_dir",
+      };
+    }
+  }
+
+  // (d) tsc on PATH
+  const pathTsc = findBinaryOnPath(binName, pathEnv);
+  if (pathTsc) {
+    return {
+      found: true,
+      tscPath: pathTsc,
+      typeRoots: resolveTypesForPrefix(),
+      source: "path",
+    };
+  }
+
+  return {
+    found: false,
+    tscPath: null,
+    typeRoots: resolveTypesForPrefix(),
+    source: "missing",
+  };
+}
+
+export function buildTscArgs(resolution: TscResolution, tsconfigPath = "tsconfig.json"): string[] {
+  const args = ["-p", tsconfigPath, "--noEmit"];
+  if (resolution.typeRoots) {
+    args.push("--types", "node", "--typeRoots", resolution.typeRoots);
+  }
+  return args;
+}
+
+export function runTypecheckCli(): number {
+  const repoRoot = DEFAULT_REPO_ROOT;
+  const resolution = resolveTscToolchain({ repoRoot });
+  if (!resolution.found || !resolution.tscPath) {
+    console.error(
+      "typecheck error: could not locate 'tsc'. Install sandboxed tools via:\n" +
+        "  npm install --prefix ../.tools typescript @types/node\n" +
+        "or set SWARMLOOP_TOOLS_DIR to a directory containing node_modules/.bin/tsc.",
+    );
+    return 1;
+  }
+
+  const args = buildTscArgs(resolution, "tsconfig.json");
+  const result = spawnSync(resolution.tscPath, args, {
+    cwd: repoRoot,
+    stdio: "inherit",
+    env: process.env,
+  });
+
+  if (result.error) {
+    console.error(`typecheck error: failed to execute ${resolution.tscPath}: ${result.error.message}`);
+    return 1;
+  }
+  return result.status ?? 1;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === SCRIPT_FILE) {
+  process.exit(runTypecheckCli());
+}

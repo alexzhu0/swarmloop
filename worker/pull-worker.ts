@@ -17,6 +17,8 @@ import { TurnStreamPublisher } from "./stream-publisher.ts";
 
 export interface PullWorkerOptions {
   apiUrl: string;
+  token?: string;
+  operatorToken?: string;
   registry: ProfileRegistry;
   workerId?: string;
   stateDir?: string;
@@ -162,7 +164,10 @@ export class SwarmPullWorker {
     this.onLog = options.onLog ?? (() => {});
     this.onHeartbeat = options.onHeartbeat;
 
-    this.client = new SwarmHttpClient({ apiUrl: this.apiUrl });
+    this.client = new SwarmHttpClient({
+      apiUrl: this.apiUrl,
+      token: options.token ?? options.operatorToken,
+    });
     this.activeJobs = new Map();
     this.inFlightClaims = new Set();
     this.stopHookRejectionsByMember = new Map();
@@ -453,9 +458,11 @@ export class SwarmPullWorker {
             if (
               status === 404 ||
               status === 403 ||
+              status === 401 ||
               code === "TURN_NOT_FOUND" ||
               code === "INVALID_TURN_TOKEN" ||
-              code === "FORBIDDEN_ACTION"
+              code === "FORBIDDEN_ACTION" ||
+              code === "UNAUTHORIZED"
             ) {
               this.leaseLosses += 1;
               entry.abortReason = "lease_lost";

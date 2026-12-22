@@ -26,10 +26,12 @@ export function renderDashboardHtml(): string {
       background: var(--bg);
       color: var(--text);
       height: 100vh;
-      display: grid;
-      grid-template-rows: 56px 1fr;
+      display: flex;
+      flex-direction: column;
     }
     header {
+      height: 56px;
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -59,6 +61,7 @@ export function renderDashboardHtml(): string {
       display: grid;
       grid-template-columns: 310px 1fr 340px;
       min-height: 0;
+      flex: 1;
     }
     section {
       border-right: 1px solid var(--border);
@@ -217,6 +220,19 @@ export function renderDashboardHtml(): string {
       max-height: 54px;
       overflow: hidden;
     }
+    .auth-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 18px;
+      background: rgba(245, 185, 66, 0.14);
+      border-bottom: 1px solid var(--amber);
+      font-size: 13px;
+    }
+    .auth-banner.open { display: flex; flex-wrap: wrap; }
+    .auth-banner .auth-form { display: flex; align-items: center; gap: 8px; }
+    .auth-banner input { width: 260px; }
     @media (max-width: 980px) {
       main { grid-template-columns: 1fr; overflow-y: auto; }
     }
@@ -231,10 +247,20 @@ export function renderDashboardHtml(): string {
     </div>
     <div class="controls">
       <select id="swarmSelect"></select>
+      <button id="tokenBtn" title="Set or update operator token">Auth</button>
       <button id="whyBtn">Why Trace</button>
       <button class="primary" id="newSwarmBtn">+ New Swarm</button>
     </div>
   </header>
+
+  <div class="auth-banner" id="authBanner">
+    <span id="authBannerMsg">Operator token required to access this kernel API.</span>
+    <div class="auth-form">
+      <input id="operatorTokenInput" type="password" placeholder="Paste operator token..." autocomplete="off" />
+      <button class="primary" id="saveTokenBtn">Connect</button>
+      <button id="clearTokenBtn">Clear</button>
+    </div>
+  </div>
 
   <main>
     <section>
@@ -274,13 +300,58 @@ export function renderDashboardHtml(): string {
   </div>
 
   <script>
+    const TOKEN_STORAGE_KEY = "swarmloop_operator_token";
     let state = { swarms: {} };
     let profiles = [];
     let selectedSwarmId = null;
     let selectedChannel = "all";
     let streamsByTurn = {};
+    let eventSource = null;
 
     const $ = (id) => document.getElementById(id);
+
+    function initOperatorToken() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const fromUrl = (params.get("token") || "").trim();
+        if (fromUrl) {
+          sessionStorage.setItem(TOKEN_STORAGE_KEY, fromUrl);
+          params.delete("token");
+          const qs = params.toString();
+          const cleanUrl = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
+          window.history.replaceState({}, "", cleanUrl);
+          return fromUrl;
+        }
+        return (sessionStorage.getItem(TOKEN_STORAGE_KEY) || "").trim();
+      } catch {
+        return "";
+      }
+    }
+
+    let operatorToken = initOperatorToken();
+
+    function showAuthBanner(msg) {
+      $("authBannerMsg").textContent = msg || "Operator token required to access this kernel API.";
+      $("authBanner").classList.add("open");
+      $("sseDot").style.background = "var(--amber)";
+    }
+
+    function hideAuthBanner() {
+      $("authBanner").classList.remove("open");
+    }
+
+    function setOperatorToken(nextToken) {
+      operatorToken = (nextToken || "").trim();
+      try {
+        if (operatorToken) {
+          sessionStorage.setItem(TOKEN_STORAGE_KEY, operatorToken);
+        } else {
+          sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+    }
 
     function esc(str) {
       return String(str ?? "")
@@ -295,13 +366,28 @@ export function renderDashboardHtml(): string {
     }
 
     async function api(method, path, body) {
+      const headers = {};
+      if (body) headers["content-type"] = "application/json";
+      if (operatorToken) headers["authorization"] = "Bearer " + operatorToken;
       const res = await fetch(path, {
         method,
-        headers: body ? { "content-type": "application/json" } : {},
+        headers,
         body: body ? JSON.stringify(body) : undefined,
       });
-      const json = await res.json();
+      let json = {};
+      try {
+        json = await res.json();
+      } catch {
+        // non-JSON error body
+      }
+      if (res.status === 401) {
+        showAuthBanner(json.error?.message || "Unauthorized (401) — enter operator token to connect.");
+        const err = new Error(json.error?.message || "Unauthorized");
+        err.status = 401;
+        throw err;
+      }
       if (!res.ok) throw new Error(json.error?.message || res.statusText);
+      hideAuthBanner();
       return json;
     }
 
@@ -675,22 +761,67 @@ export function renderDashboardHtml(): string {
       } catch (err) { alert(err.message); }
     };
 
-    const es = new EventSource("/v1/events/stream");
-    es.addEventListener("snapshot", () => { $("sseDot").style.background = "var(--green)"; refresh(); });
-    es.addEventListener("ledger", () => refresh());
-    es.addEventListener("turn_stream", (event) => {
-      try {
-        const chunk = JSON.parse(event.data);
-        if (chunk && chunk.swarmId === selectedSwarmId) {
-          ingestStreamEvent(chunk);
-          renderLiveStreams();
+    function connectSse() {
+      if (eventSource) {
+        try { eventSource.close(); } catch {}
+        eventSource = null;
+      }
+      const streamUrl = operatorToken
+        ? "/v1/events/stream?token=" + encodeURIComponent(operatorToken)
+        : "/v1/events/stream";
+      const es = new EventSource(streamUrl);
+      eventSource = es;
+      es.addEventListener("snapshot", () => {
+        $("sseDot").style.background = "var(--green)";
+        hideAuthBanner();
+        refresh().catch(() => {});
+      });
+      es.addEventListener("ledger", () => { refresh().catch(() => {}); });
+      es.addEventListener("turn_stream", (event) => {
+        try {
+          const chunk = JSON.parse(event.data);
+          if (chunk && chunk.swarmId === selectedSwarmId) {
+            ingestStreamEvent(chunk);
+            renderLiveStreams();
+          }
+        } catch {
+          // ignore malformed stream frame
         }
-      } catch {
-        // ignore malformed stream frame
+      });
+      es.onerror = () => { $("sseDot").style.background = "var(--red)"; };
+    }
+
+    $("tokenBtn").addEventListener("click", () => {
+      $("operatorTokenInput").value = operatorToken;
+      if ($("authBanner").classList.contains("open")) {
+        hideAuthBanner();
+      } else {
+        showAuthBanner(operatorToken ? "Update or clear operator token:" : "Enter operator token to authenticate:");
+        $("operatorTokenInput").focus();
       }
     });
-    es.onerror = () => { $("sseDot").style.background = "var(--red)"; };
-    refresh();
+
+    $("saveTokenBtn").addEventListener("click", () => {
+      setOperatorToken($("operatorTokenInput").value);
+      connectSse();
+      refresh().catch(() => {});
+    });
+
+    $("operatorTokenInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        $("saveTokenBtn").click();
+      }
+    });
+
+    $("clearTokenBtn").addEventListener("click", () => {
+      $("operatorTokenInput").value = "";
+      setOperatorToken("");
+      connectSse();
+      refresh().catch(() => {});
+    });
+
+    connectSse();
+    refresh().catch(() => {});
   </script>
 </body>
 </html>`;
