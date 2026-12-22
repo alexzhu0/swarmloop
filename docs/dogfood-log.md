@@ -4,7 +4,7 @@
 
 - **Date**: 2026-12-22
 - **Swarm ID**: `swm-battle-1`
-- **Target Worktree**: `/Users/dtalex/contributor/alexzhu0/swarmloop/pr-002-dogfood` (branch `dogfood/battle-1`, branched from `c27a20d`)
+- **Target Worktree**: `<workspace>/swarmloop/pr-002-dogfood` (branch `dogfood/battle-1`, branched from `c27a20d`)
 - **Merge Gate `verifyCommand`**: `npm run typecheck && npm test`
 - **Sandbox Mode**: `auto` (`macos-seatbelt` via `/usr/bin/sandbox-exec`)
 - **Final Outcome**: **COMPLETED AUTONOMOUSLY** — 6 files changed (`+1,530 / -4`), **84/84 tests passing**, `npm run typecheck` exit 0, **0 human code edits** to either feature.
@@ -13,11 +13,11 @@
 
 | Member | Archetype | CLI Profile | Binary & Version | Workspace Mode | Branch / Ownership | Turns |
 | :--- | :--- | :--- | :--- | :--- | :--- | ---: |
-| `@coordinator` | `coordinator` | `codex` | `/Users/dtalex/.local/bin/codex` (`codex-cli 0.179.0-alpha.5.1`, auto-MCP) | `inherit` (read-only Seatbelt) | Orchestration only (0 code edits) | 4 |
+| `@coordinator` | `coordinator` | `codex` | `~/.local/bin/codex` (`codex-cli 0.179.0-alpha.5.1`, auto-MCP) | `inherit` (read-only Seatbelt) | Orchestration only (0 code edits) | 4 |
 | `@webhook` | `author` | `dsh` | `.tools/node_modules/.bin/dsh` (`0.3.0-rc.4`, Cordis credentials patch) | `share` (git worktree) | `swarm/swm-battle-1/webhook` (`adapters/channels/webhook-callback.ts`, `kernel/http.ts`, `tests/webhook-callback.test.ts`) | 1 |
-| `@logs` | `author` | `codex` | `/Users/dtalex/.local/bin/codex` (`codex-cli 0.179.0-alpha.5.1`) | `share` (git worktree) | `swarm/swm-battle-1/logs` (`cli/logs.ts`, `tests/logs.test.ts`) | 1 |
-| `@cli-wiring` | `author` | `codex` | `/Users/dtalex/.local/bin/codex` (`codex-cli 0.179.0-alpha.5.1`) | `share` (git worktree) | `swarm/swm-battle-1/cli-wiring` (`cli/main.ts`, `tests/webhook-callback.test.ts`, `tests/logs.test.ts`) | 1 |
-| `@verifier` | `verifier` | `openclaw` | `/Users/dtalex/.local/node/bin/openclaw` (`OpenClaw 2026.12.7 (717efdc)`, `--local --json`) | `inherit` (read-only Seatbelt) | Read-only auditor across Wave 1 & Wave 2 | 5 (incl. 1 recovered) |
+| `@logs` | `author` | `codex` | `~/.local/bin/codex` (`codex-cli 0.179.0-alpha.5.1`) | `share` (git worktree) | `swarm/swm-battle-1/logs` (`cli/logs.ts`, `tests/logs.test.ts`) | 1 |
+| `@cli-wiring` | `author` | `codex` | `~/.local/bin/codex` (`codex-cli 0.179.0-alpha.5.1`) | `share` (git worktree) | `swarm/swm-battle-1/cli-wiring` (`cli/main.ts`, `tests/webhook-callback.test.ts`, `tests/logs.test.ts`) | 1 |
+| `@verifier` | `verifier` | `openclaw` | `~/.local/node/bin/openclaw` (`OpenClaw 2026.12.7 (717efdc)`, `--local --json`) | `inherit` (read-only Seatbelt) | Read-only auditor across Wave 1 & Wave 2 | 5 (incl. 1 recovered) |
 
 ### 2. Quantitative Metrics
 

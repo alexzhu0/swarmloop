@@ -3,21 +3,46 @@
   "version": "1.0.0",
   "description": "Cross-architecture portable multi-agent Swarm kernel with shared blackboard, @mention reactive wakeup, Git worktree isolation, and event-sourced governance.",
   "license": "MIT",
+  "author": "Alexzhu",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexzhu0/swarmloop.git"
+  },
+  "homepage": "https://github.com/alexzhu0/swarmloop#readme",
+  "bugs": {
+    "url": "https://github.com/alexzhu0/swarmloop/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=24"
   },
+  "files": [
+    "bin",
+    "kernel",
+    "protocol",
+    "workspace",
+    "adapters",
+    "worker",
+    "integrations",
+    "skills",
+    "ui",
+    "cli",
+    "examples",
+    "LICENSE",
+    "README.md",
+    "INSTALL.md"
+  ],
   "bin": {
     "swarmloop": "./bin/swarmloop.ts"
   },
   "scripts": {
-    "typecheck": "node scripts/typecheck.ts",
-    "test": "node --test tests/*.test.ts",
-    "test:live": "node scripts/verify-live-swarm.ts",
-    "sim": "node sim/run.ts",
-    "sim:stress": "node sim/run.ts --seeds 42,1337,9001,314159,202604 --steps 10000 --check-determinism",
-    "demo": "node bin/swarmloop.ts demo",
-    "start": "node bin/swarmloop.ts up"
+    "typecheck": "node --disable-warning=ExperimentalWarning scripts/typecheck.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
+    "test:live": "node --disable-warning=ExperimentalWarning scripts/verify-live-swarm.ts",
+    "sim": "node --disable-warning=ExperimentalWarning sim/run.ts",
+    "sim:stress": "node --disable-warning=ExperimentalWarning sim/run.ts --seeds 42,1337,9001,314159,202604 --steps 10000 --check-determinism",
+    "demo": "node --disable-warning=ExperimentalWarning bin/swarmloop.ts demo",
+    "start": "node --disable-warning=ExperimentalWarning bin/swarmloop.ts up"
   },
   "dependencies": {}
 }

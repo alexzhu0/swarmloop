@@ -28,6 +28,7 @@ import { provisionWorkspace } from "../workspace/git-worktree.ts";
 import {
   buildLinuxBwrapArgs,
   buildMacosSeatbeltProfile,
+  probeSandbox,
   resolveGitWorktreeWritePaths,
   SandboxUnavailableError,
   wrapCommandWithSandbox,
@@ -117,6 +118,12 @@ function connectSse(url: string): Promise<{
 }
 
 describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host Watchdog", () => {
+  const realSandboxProbe =
+    process.platform === "darwin" || process.platform === "linux"
+      ? probeSandbox({ bypassCache: true })
+      : null;
+  const canRunRealOsSandbox = Boolean(realSandboxProbe?.available && realSandboxProbe.smokeTestPassed);
+
   it("generates macOS Seatbelt and Linux bwrap profiles accurately and enforces off/auto/strict modes", () => {
     const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-sb-unit-")));
     const repoDir = path.join(tmpRoot, "repo");
@@ -218,6 +225,92 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
       assert.ok(bwrapShare.some((arg) => arg.includes(path.join(".git", "worktrees"))));
       assert.ok(bwrapShare.includes(path.join(repoDir, ".git", "refs", "heads", "swarm", "s-sb")));
 
+      // Sibling branch ref must be --ro-bind protected when binding refs/heads/swarm/<swarmId> writable
+      const wtSib = provisionWorkspace({
+        stateDir,
+        rootWorkspace: repoDir,
+        swarmId: "s-sb",
+        memberName: "coder-2",
+        mode: "share",
+      });
+      const bwrapWithSib = buildLinuxBwrapArgs(
+        {
+          mode: "strict",
+          workspaceMode: "share",
+          rootWorkspace: repoDir,
+          workspacePath: wt.workspacePath,
+          branchName: wt.branchName,
+          stateDir,
+          platform: "linux",
+        },
+        "/usr/bin/git",
+        ["commit"],
+      );
+      const sibRefPath = path.join(repoDir, ".git", "refs", "heads", "swarm", "s-sb", "coder-2");
+      const sibRoIdx = bwrapWithSib.findIndex(
+        (arg, idx) => arg === "--ro-bind" && bwrapWithSib[idx + 1] === sibRefPath,
+      );
+      assert.ok(sibRoIdx >= 0, `expected --ro-bind for sibling ref ${sibRefPath}`);
+      assert.ok(wtSib.workspacePath.length > 0);
+
+      // Missing narrow git log dir is created by wrapCommandWithSandbox for Linux share mode
+      const logsSwarmDir = path.join(repoDir, ".git", "logs", "refs", "heads", "swarm", "s-sb");
+      fs.rmSync(logsSwarmDir, { recursive: true, force: true });
+      assert.equal(fs.existsSync(logsSwarmDir), false);
+      if (process.platform !== "linux" || canRunRealOsSandbox) {
+        const wrappedLinuxShare = wrapCommandWithSandbox("/usr/bin/git", ["commit"], {
+          mode: "strict",
+          workspaceMode: "share",
+          rootWorkspace: repoDir,
+          workspacePath: wt.workspacePath,
+          branchName: wt.branchName,
+          stateDir,
+          platform: "linux",
+          binaryOverride:
+            process.platform === "linux"
+              ? (realSandboxProbe?.binaryPath ?? "/usr/bin/bwrap")
+              : "/usr/bin/bwrap",
+        });
+        assert.equal(wrappedLinuxShare.sandboxApplied, true);
+        assert.equal(fs.existsSync(logsSwarmDir), true);
+        assert.ok(wrappedLinuxShare.args.includes(logsSwarmDir));
+      }
+
+      // On Linux, a failing bwrap smoke check degrades gracefully in auto mode and fails closed in strict mode
+      if (process.platform === "linux") {
+        const falseBin = fs.existsSync("/bin/false") ? "/bin/false" : "/usr/bin/false";
+        const autoBlocked = wrapCommandWithSandbox("node", ["-v"], {
+          mode: "auto",
+          workspaceMode: "inherit",
+          rootWorkspace: repoDir,
+          workspacePath: repoDir,
+          stateDir,
+          platform: "linux",
+          binaryOverride: falseBin,
+        });
+        assert.equal(autoBlocked.sandboxApplied, false);
+        assert.equal(autoBlocked.backend, "none");
+        assert.match(autoBlocked.reason ?? "", /smoke test failed/);
+        assert.throws(
+          () =>
+            wrapCommandWithSandbox("node", ["-v"], {
+              mode: "strict",
+              workspaceMode: "inherit",
+              rootWorkspace: repoDir,
+              workspacePath: repoDir,
+              stateDir,
+              platform: "linux",
+              binaryOverride: falseBin,
+            }),
+          (err: unknown) => err instanceof SandboxUnavailableError && err.code === "SANDBOX_UNAVAILABLE",
+        );
+      }
+
+      // probeSandbox returns unavailable when binaryOverride is null
+      const unavailableProbe = probeSandbox({ platform: "linux", binaryOverride: null });
+      assert.equal(unavailableProbe.available, false);
+      assert.equal(unavailableProbe.smokeTestPassed, false);
+
       // resolveTurnSandboxConfig in strict mode must fail closed if rootWorkspace is missing for share/branch
       assert.throws(
         () =>
@@ -271,8 +364,8 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
   });
 
   it(
-    "enforces OS write-path sandboxing via real macOS sandbox-exec subprocesses for inherit, share, and branch workspaces",
-    { skip: process.platform !== "darwin" },
+    "enforces OS write-path sandboxing via real OS sandbox subprocesses (macOS sandbox-exec / Linux bwrap) for inherit, share, and branch workspaces",
+    { skip: !canRunRealOsSandbox },
     async () => {
       const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-sb-real-")));
       const repoDir = path.join(tmpRoot, "repo");
@@ -350,8 +443,8 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
           },
         });
         assert.equal(inheritWriteRoot.code, 0, `stderr: ${inheritWriteRoot.stderr}`);
-        assert.match(inheritWriteRoot.stdout, /BLOCKED_ROOT:EPERM/);
-        assert.match(inheritWriteRoot.stdout, /BLOCKED_WT:EPERM/);
+        assert.match(inheritWriteRoot.stdout, /BLOCKED_ROOT:(EPERM|EROFS)/);
+        assert.match(inheritWriteRoot.stdout, /BLOCKED_WT:(EPERM|EROFS)/);
         assert.equal(fs.existsSync(path.join(repoDir, "forbidden.txt")), false);
         assert.equal(fs.existsSync(path.join(wt1.workspacePath, "tamper-by-inherit.txt")), false);
         assert.equal(fs.existsSync(path.join(stateDir, "inherit-ok.txt")), true);
@@ -451,9 +544,10 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         assert.equal(shareEscapeAttempts.code, 0, `stderr: ${shareEscapeAttempts.stderr}`);
         const escapeLines = shareEscapeAttempts.stdout.trim().split(/\r?\n/);
         assert.equal(escapeLines.length, 8);
-        for (const line of escapeLines) {
-          assert.match(line, /^BLOCKED:EPERM$/);
+        for (let i = 0; i < 7; i += 1) {
+          assert.match(escapeLines[i], /^BLOCKED:(EPERM|EROFS)$/);
         }
+        assert.match(escapeLines[7], /^BLOCKED:(EPERM|EROFS|EXDEV)$/);
         assert.equal(fs.existsSync(path.join(repoDir, "escape.txt")), false);
         assert.equal(fs.existsSync(path.join(wt2.workspacePath, "tamper.txt")), false);
 
@@ -558,8 +652,8 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
           const sw = supStore.getState().swarms["swm-sup-sb"];
           const coordPost = sw.board.find((p) => p.author === "coordinator" && p.kind === "message");
           const coderPost = sw.board.find((p) => p.author === "coder" && p.kind === "message");
-          assert.ok(coordPost && coordPost.body.includes("rootWrite=EPERM"));
-          assert.ok(coderPost && coderPost.body.includes("rootWrite=EPERM"));
+          assert.ok(coordPost && /rootWrite=(EPERM|EROFS)/.test(coordPost.body));
+          assert.ok(coderPost && /rootWrite=(EPERM|EROFS)/.test(coderPost.body));
           assert.equal(fs.existsSync(path.join(repoDir, "coordinator-escape.txt")), false);
           assert.equal(fs.existsSync(path.join(repoDir, "coder-escape.txt")), false);
           assert.equal(
@@ -1630,8 +1724,8 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         );
       }
 
-      // 3. On macOS with real git reftable support, execute a real sandboxed git commit inside the worktree
-      if (process.platform === "darwin" && realReftableSupported) {
+      // 3. On macOS / Linux with real OS sandbox and git reftable support, execute a real sandboxed git commit inside the worktree
+      if (canRunRealOsSandbox && realReftableSupported) {
         const res = await spawnProcess({
           program: "/bin/sh",
           args: [
@@ -2021,8 +2115,8 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         "readOnly share sandbox must --ro-bind workspacePath",
       );
 
-      // On macOS, verify real sandbox-exec blocks writes to BOTH rootWorkspace AND share workspacePath
-      if (process.platform === "darwin") {
+      // On macOS / Linux with real OS sandbox, verify sandbox blocks writes to BOTH rootWorkspace AND share workspacePath
+      if (canRunRealOsSandbox) {
         const res = await spawnProcess({
           program: process.execPath,
           args: [
@@ -2048,8 +2142,8 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         });
         assert.equal(res.code, 0, `sandboxed readonly check failed: ${res.stderr}`);
         const parsed = JSON.parse(res.stdout.trim()) as { root: string; ws: string };
-        assert.equal(parsed.root, "EPERM");
-        assert.equal(parsed.ws, "EPERM");
+        assert.match(parsed.root, /^(EPERM|EROFS)$/);
+        assert.match(parsed.ws, /^(EPERM|EROFS)$/);
         assert.equal(fs.existsSync(path.join(repoDir, "should-fail.txt")), false);
         assert.equal(fs.existsSync(path.join(wt.workspacePath, "should-fail.txt")), false);
       }

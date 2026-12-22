@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveToolProgram } from "../adapters/agents/types.ts";
 import { resolveTscToolchain, type TscResolutionSource } from "../scripts/typecheck.ts";
-import { detectSandboxBackend, type SandboxBackend } from "../workspace/sandbox.ts";
+import { probeSandbox, type SandboxBackend } from "../workspace/sandbox.ts";
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -138,81 +138,26 @@ function checkGit(pathEnv: string): DoctorGitCheck {
 }
 
 function checkSandbox(pathEnv: string): DoctorSandboxCheck {
-  const platform = process.platform;
-  const detected = detectSandboxBackend({ platform, pathEnv });
-  if (detected.backend === "none" || !detected.binaryPath) {
+  const probe = probeSandbox({ platform: process.platform, pathEnv, bypassCache: true });
+  if (probe.backend === "linux-bwrap" && probe.binaryPath) {
+    const bwrapVersion = readCommandVersion(probe.binaryPath, ["--version"]);
+    const prefix = bwrapVersion ? `bubblewrap (${bwrapVersion})` : "bubblewrap";
     return {
-      ok: false,
-      platform,
-      backend: detected.backend,
-      binaryPath: null,
-      smokeTestPassed: false,
-      detail: detected.reason ?? "No OS sandbox backend available",
+      ok: probe.smokeTestPassed,
+      platform: probe.platform,
+      backend: probe.backend,
+      binaryPath: probe.binaryPath,
+      smokeTestPassed: probe.smokeTestPassed,
+      detail: `${prefix} — ${probe.detail}`,
     };
   }
-
-  if (detected.backend === "macos-seatbelt") {
-    try {
-      const smoke = spawnSync(
-        detected.binaryPath,
-        ["-p", "(version 1)(allow default)", "--", "/usr/bin/true"],
-        {
-          encoding: "utf8",
-          timeout: 5_000,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      const passed = smoke.status === 0;
-      return {
-        ok: passed,
-        platform,
-        backend: detected.backend,
-        binaryPath: detected.binaryPath,
-        smokeTestPassed: passed,
-        detail: passed
-          ? "macOS Seatbelt sandbox-exec smoke test passed"
-          : `sandbox-exec smoke test failed (exit ${String(smoke.status)}): ${(smoke.stderr || "").trim()}`.trim(),
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        platform,
-        backend: detected.backend,
-        binaryPath: detected.binaryPath,
-        smokeTestPassed: false,
-        detail: `sandbox-exec error: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
-
-  // Linux bubblewrap
-  const bwrapVersion = readCommandVersion(detected.binaryPath, ["--version"]);
-  let smokeTestPassed = false;
-  let detail = bwrapVersion ? `bubblewrap (${bwrapVersion})` : "bubblewrap found";
-  try {
-    const smoke = spawnSync(
-      detected.binaryPath,
-      ["--ro-bind", "/", "/", "--", "/bin/true"],
-      {
-        encoding: "utf8",
-        timeout: 5_000,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    smokeTestPassed = smoke.status === 0;
-    detail = smokeTestPassed
-      ? `${detail} — smoke test passed`
-      : `${detail} — binary present (namespace smoke exit ${String(smoke.status)})`;
-  } catch {
-    smokeTestPassed = false;
-  }
   return {
-    ok: true,
-    platform,
-    backend: detected.backend,
-    binaryPath: detected.binaryPath,
-    smokeTestPassed,
-    detail,
+    ok: probe.available && probe.smokeTestPassed,
+    platform: probe.platform,
+    backend: probe.backend,
+    binaryPath: probe.binaryPath,
+    smokeTestPassed: probe.smokeTestPassed,
+    detail: probe.detail,
   };
 }
 

@@ -8,6 +8,8 @@ jobs:
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      NODE_OPTIONS: "--disable-warning=ExperimentalWarning"
     strategy:
       fail-fast: false
       matrix:
@@ -22,11 +24,13 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install bubblewrap (Ubuntu)
+      - name: Install & enable bubblewrap (Ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / -- /bin/true
 
       - name: Install sandboxed TypeScript toolchain
         run: |

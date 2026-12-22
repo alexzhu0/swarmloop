@@ -369,8 +369,8 @@ function formatMatrix(rows: CliVerificationRow[]): string {
 }
 
 async function main(): Promise<void> {
-  const codexBin = resolveKnownBinary("codex", ["/Users/dtalex/.local/bin/codex"]);
-  const openclawBin = resolveKnownBinary("openclaw", ["/Users/dtalex/.local/node/bin/openclaw"]);
+  const codexBin = resolveKnownBinary("codex", [path.join(os.homedir(), ".local", "bin", "codex")]);
+  const openclawBin = resolveKnownBinary("openclaw", [path.join(os.homedir(), ".local", "node", "bin", "openclaw")]);
   const dshBin = resolveDshProgram();
   const piBin = resolvePiProgram();
 
