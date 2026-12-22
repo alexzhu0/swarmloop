@@ -1,0 +1,83 @@
+{
+  "codex": {
+    "driver": "codex",
+    "description": "OpenAI Codex CLI (exec --json / exec resume + auto-mounted mid-turn MCP)",
+    "program": "codex",
+    "config": {
+      "autoMcp": true
+    },
+    "fallbackProfile": "claude",
+    "cooldownMs": 30000
+  },
+  "dsh": {
+    "driver": "dsh",
+    "description": "DeepSeek Harness (dsh headless --json --permission-mode workspace-write)",
+    "program": "dsh",
+    "config": {
+      "access": "edit"
+    },
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "dsh-readonly": {
+    "driver": "dsh",
+    "description": "DeepSeek Harness Read-Only (dsh headless --json --permission-mode read-only)",
+    "program": "dsh",
+    "config": {
+      "access": "read"
+    },
+    "cooldownMs": 30000
+  },
+  "openclaw": {
+    "driver": "openclaw",
+    "description": "OpenClaw Agent (resumable --local --session-id --json mode)",
+    "program": "openclaw",
+    "config": {
+      "mode": "session",
+      "local": true,
+      "json": true
+    },
+    "fallbackProfile": "dsh-readonly",
+    "cooldownMs": 30000
+  },
+  "pi": {
+    "driver": "pi",
+    "description": "Pi Coding Agent (--print --session <file>.pi.jsonl + native Pi Extension)",
+    "program": "pi",
+    "config": {
+      "autoExtension": true
+    },
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "claude": {
+    "driver": "claude",
+    "description": "Claude Code (-p --output-format json --resume + auto-mounted mid-turn MCP)",
+    "program": "claude",
+    "config": {
+      "autoMcp": true
+    },
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "gemini-acp": {
+    "driver": "acp",
+    "description": "Gemini CLI via Agent Client Protocol (gemini --acp)",
+    "command": [
+      "gemini",
+      "--acp"
+    ],
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "opencode-acp": {
+    "driver": "acp",
+    "description": "OpenCode via Agent Client Protocol (opencode acp)",
+    "command": [
+      "opencode",
+      "acp"
+    ],
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  }
+}

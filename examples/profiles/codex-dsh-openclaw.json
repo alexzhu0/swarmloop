@@ -1,0 +1,43 @@
+{
+  "codex": {
+    "driver": "codex",
+    "description": "Coordinator & fallback author via OpenAI Codex CLI (auto-mounted mid-turn MCP)",
+    "program": "codex",
+    "config": {
+      "autoMcp": true
+    },
+    "fallbackProfile": "openclaw",
+    "cooldownMs": 30000
+  },
+  "dsh": {
+    "driver": "dsh",
+    "description": "Parallel git-worktree author via DeepSeek Harness (workspace-write)",
+    "program": "dsh",
+    "config": {
+      "access": "edit"
+    },
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "openclaw": {
+    "driver": "openclaw",
+    "description": "Read-only verifier via OpenClaw local session (--local --json)",
+    "program": "openclaw",
+    "config": {
+      "mode": "session",
+      "local": true,
+      "json": true
+    },
+    "fallbackProfile": "dsh-readonly",
+    "cooldownMs": 30000
+  },
+  "dsh-readonly": {
+    "driver": "dsh",
+    "description": "Read-only verifier fallback via DeepSeek Harness (read-only OS sandbox)",
+    "program": "dsh",
+    "config": {
+      "access": "read"
+    },
+    "cooldownMs": 30000
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "claude": {
+    "driver": "claude",
+    "description": "Coordinator via Claude Code (-p --output-format json --resume + auto-mounted MCP)",
+    "program": "claude",
+    "config": {
+      "autoMcp": true
+    },
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "pi": {
+    "driver": "pi",
+    "description": "Parallel git-worktree authors via Pi Coding Agent (native in-process extension)",
+    "program": "pi",
+    "config": {
+      "autoExtension": true
+    },
+    "fallbackProfile": "codex",
+    "cooldownMs": 30000
+  },
+  "codex": {
+    "driver": "codex",
+    "description": "Verifier & fallback author via OpenAI Codex CLI (auto-mounted mid-turn MCP)",
+    "program": "codex",
+    "config": {
+      "autoMcp": true
+    },
+    "fallbackProfile": "claude",
+    "cooldownMs": 30000
+  }
+}
