@@ -3,10 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { executeSwarmToolCall, MCP_TOOLS } from "../cli/mcp.ts";
 import { decide } from "../kernel/decide.ts";
 import { evolve, replayLedger } from "../kernel/evolve.ts";
-import { extractRawMentions, isValidMemberName } from "../kernel/mentions.ts";
-import { explainWhy, listReadyMembers } from "../kernel/query.ts";
+import { startKernelHttpServer } from "../kernel/http.ts";
+import { extractRawMentions, isValidMemberName, resolveMentions } from "../kernel/mentions.ts";
+import { explainWhy, getMemberUnreadPosts, listReadyMembers } from "../kernel/query.ts";
 import { EventSourcedStore, hashTurnToken } from "../kernel/store.ts";
 import {
   createInitialStoreState,
@@ -15,6 +17,7 @@ import {
   type LedgerEvent,
   type StoreState,
 } from "../kernel/types.ts";
+import { SwarmHttpClient } from "../protocol/client.ts";
 
 function runPure(
   state: StoreState,
@@ -543,6 +546,628 @@ describe("Pure Event-Sourced Swarm Kernel", () => {
       assert.match(whyText, /Swarm s-persist/);
       assert.match(whyText, /daemon_restart_recovery/);
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports group prefix @<base> addressing, group kill, and killed-name non-reuse tombstone", () => {
+    let st = createInitialStoreState();
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "CreateSwarm",
+        swarmId: "s-grp",
+        title: "Group Parity",
+        goal: "Test group addressing and kill",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+      },
+      1000,
+      "c1",
+    ));
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-grp",
+        actor: "coordinator",
+        baseName: "coder",
+        profile: "prof-b",
+        brief: "Implement shards",
+        workspaceMode: "inherit",
+        n: 3,
+      },
+      1001,
+      "a1",
+    ));
+    // Add a non-numeric suffix member to ensure ^coder-\d+$ does NOT match coder-extra
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-grp",
+        actor: "coordinator",
+        baseName: "coder-extra",
+        profile: "prof-b",
+        brief: "Extra non-sharded worker",
+        workspaceMode: "inherit",
+      },
+      1002,
+      "a2",
+    ));
+
+    // Kill coder-2 so group @coder excludes killed members
+    ({ state: st } = runPure(
+      st,
+      { type: "KillMember", swarmId: "s-grp", actor: "coordinator", targetName: "coder-2" },
+      1003,
+      "k1",
+    ));
+    assert.equal(st.swarms["s-grp"].members["coder-2"].state, "killed");
+
+    // Tombstone check: cannot reuse killed member name coder-2
+    assert.throws(
+      () =>
+        decide(
+          st,
+          {
+            type: "AddMembers",
+            swarmId: "s-grp",
+            actor: "coordinator",
+            baseName: "coder-2",
+            profile: "prof-b",
+            brief: "Resurrect",
+            workspaceMode: "inherit",
+          },
+          { nowMs: 1004, idSeed: "tomb" },
+        ),
+      (err: unknown) => err instanceof KernelDecisionError && err.code === "MEMBER_ALREADY_EXISTS",
+    );
+
+    // @coder from coder-1 wakes coder-3 only (excludes author coder-1, killed coder-2, non-numeric coder-extra)
+    const mentionsFromWorker = resolveMentions({
+      body: "Hey @coder sync up",
+      author: "coder-1",
+      members: st.swarms["s-grp"].members,
+      channels: st.swarms["s-grp"].channels,
+    });
+    assert.deepEqual(mentionsFromWorker, ["coder-3"]);
+
+    // @coder from coordinator wakes coder-1 and coder-3
+    const postRes = runPure(
+      st,
+      { type: "PostMessage", swarmId: "s-grp", actor: "coordinator", body: "@coder report status" },
+      1005,
+      "p1",
+    );
+    st = postRes.state;
+    const postEv = postRes.events.find((e) => e.type === "BoardPosted");
+    assert.ok(postEv && postEv.type === "BoardPosted");
+    assert.deepEqual(postEv.payload.post.mentions, ["coder-1", "coder-3"]);
+
+    // Worker coder-1 cannot group-kill coordinator-owned group 'coder'
+    assert.throws(
+      () =>
+        decide(
+          st,
+          { type: "KillMember", swarmId: "s-grp", actor: "coder-1", targetName: "coder" },
+          { nowMs: 1006, idSeed: "kf" },
+        ),
+      (err: unknown) => err instanceof KernelDecisionError && err.code === "FORBIDDEN_OWNERSHIP",
+    );
+
+    // Coordinator group-kills 'coder' -> kills coder-1 and coder-3 (leaves coder-extra alive)
+    const grpKill = runPure(
+      st,
+      { type: "KillMember", swarmId: "s-grp", actor: "coordinator", targetName: "coder", reason: "done" },
+      1007,
+      "kg",
+    );
+    st = grpKill.state;
+    const killedNames = grpKill.events
+      .filter((e) => e.type === "MemberKilled")
+      .map((e) => e.payload.memberName);
+    assert.deepEqual(killedNames, ["coder-1", "coder-3"]);
+    assert.equal(st.swarms["s-grp"].members["coder-1"].state, "killed");
+    assert.equal(st.swarms["s-grp"].members["coder-3"].state, "killed");
+    assert.equal(st.swarms["s-grp"].members["coder-extra"].state, "waiting");
+  });
+
+  it("enforces scoped #channels isolation, helper inheritance, @#channel wakeups, and archive guard", () => {
+    let st = createInitialStoreState();
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "CreateSwarm",
+        swarmId: "s-ch",
+        title: "Channels",
+        goal: "Scoped channel routing",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+      },
+      1000,
+      "c1",
+    ));
+    assert.ok(st.swarms["s-ch"].channels.main);
+    assert.deepEqual(st.swarms["s-ch"].members.coordinator.channels, ["main"]);
+
+    // Create #backend and #frontend channels
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "ManageChannel",
+        swarmId: "s-ch",
+        actor: "coordinator",
+        op: "create",
+        channel: "backend",
+        topic: "API & DB",
+      },
+      1001,
+      "ch1",
+    ));
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "ManageChannel",
+        swarmId: "s-ch",
+        actor: "coordinator",
+        op: "create",
+        channel: "frontend",
+        topic: "UI",
+      },
+      1002,
+      "ch2",
+    ));
+
+    // Add be-1 subscribed to #backend, and fe-1 subscribed to #frontend
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-ch",
+        actor: "coordinator",
+        baseName: "be-1",
+        profile: "prof-b",
+        brief: "Backend lead",
+        workspaceMode: "inherit",
+        channels: ["backend"],
+      },
+      1003,
+      "a1",
+    ));
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-ch",
+        actor: "coordinator",
+        baseName: "fe-1",
+        profile: "prof-b",
+        brief: "Frontend lead",
+        workspaceMode: "inherit",
+        channels: ["frontend"],
+      },
+      1004,
+      "a2",
+    ));
+    assert.deepEqual(st.swarms["s-ch"].members["be-1"].channels, ["main", "backend"]);
+    assert.deepEqual(st.swarms["s-ch"].members["fe-1"].channels, ["main", "frontend"]);
+
+    // Helper added by be-1 inherits #backend unless overridden
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-ch",
+        actor: "be-1",
+        baseName: "be-helper",
+        profile: "prof-b",
+        brief: "DB migration helper",
+        workspaceMode: "inherit",
+      },
+      1005,
+      "a3",
+    ));
+    assert.deepEqual(st.swarms["s-ch"].members["be-helper"].channels, ["main", "backend"]);
+
+    // Helper with explicit channels: [] overrides inheritance to main-only
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-ch",
+        actor: "be-1",
+        baseName: "be-main-only",
+        profile: "prof-b",
+        brief: "Main only helper",
+        workspaceMode: "inherit",
+        channels: [],
+      },
+      1006,
+      "a4",
+    ));
+    assert.deepEqual(st.swarms["s-ch"].members["be-main-only"].channels, ["main"]);
+
+    // Posting to #backend with @#backend wakes coordinator + be-helper (excludes author be-1 and unsubscribed fe-1)
+    const chPost = runPure(
+      st,
+      {
+        type: "PostMessage",
+        swarmId: "s-ch",
+        actor: "be-1",
+        channel: "backend",
+        body: "@#backend schema ready; also ignore @#main and @#unknown",
+      },
+      1007,
+      "p1",
+    );
+    st = chPost.state;
+    const chPostEv = chPost.events.find((e) => e.type === "BoardPosted");
+    assert.ok(chPostEv && chPostEv.type === "BoardPosted");
+    assert.equal(chPostEv.payload.post.channel, "backend");
+    assert.deepEqual(chPostEv.payload.post.mentions, ["coordinator", "be-helper"]);
+
+    // Visibility isolation: be-helper and coordinator see #backend post; fe-1 does NOT!
+    const beUnread = getMemberUnreadPosts(st.swarms["s-ch"], "be-helper");
+    const feUnread = getMemberUnreadPosts(st.swarms["s-ch"], "fe-1");
+    const coordUnread = getMemberUnreadPosts(st.swarms["s-ch"], "coordinator");
+    assert.ok(beUnread.some((p) => p.seq === chPostEv.payload.post.seq));
+    assert.ok(coordUnread.some((p) => p.seq === chPostEv.payload.post.seq));
+    assert.ok(!feUnread.some((p) => p.seq === chPostEv.payload.post.seq));
+
+    // Direct @fe-1 mention inside #backend DOES become visible to fe-1
+    const crossPost = runPure(
+      st,
+      {
+        type: "PostMessage",
+        swarmId: "s-ch",
+        actor: "be-1",
+        channel: "backend",
+        body: "API contract updated @fe-1",
+      },
+      1008,
+      "p2",
+    );
+    st = crossPost.state;
+    const crossSeq = crossPost.events.find((e) => e.type === "BoardPosted")!.payload.post.seq;
+    assert.ok(getMemberUnreadPosts(st.swarms["s-ch"], "fe-1").some((p) => p.seq === crossSeq));
+
+    // Unsubscribe be-helper from #backend
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "ManageChannel",
+        swarmId: "s-ch",
+        actor: "be-1",
+        op: "unsubscribe",
+        channel: "backend",
+        memberName: "be-helper",
+      },
+      1009,
+      "u1",
+    ));
+    assert.deepEqual(st.swarms["s-ch"].members["be-helper"].channels, ["main"]);
+
+    // Archive #backend -> posting to #backend throws CHANNEL_UNAVAILABLE, and @#backend is ignored
+    ({ state: st } = runPure(
+      st,
+      { type: "ManageChannel", swarmId: "s-ch", actor: "coordinator", op: "archive", channel: "backend" },
+      1010,
+      "ar1",
+    ));
+    assert.equal(st.swarms["s-ch"].channels.backend.archived, true);
+
+    assert.throws(
+      () =>
+        decide(
+          st,
+          { type: "PostMessage", swarmId: "s-ch", actor: "be-1", channel: "backend", body: "Late post" },
+          { nowMs: 1011, idSeed: "p-arch" },
+        ),
+      (err: unknown) => err instanceof KernelDecisionError && err.code === "CHANNEL_UNAVAILABLE",
+    );
+    assert.throws(
+      () =>
+        decide(
+          st,
+          { type: "PostMessage", swarmId: "s-ch", actor: "be-1", channel: "does-not-exist", body: "Missing" },
+          { nowMs: 1012, idSeed: "p-miss" },
+        ),
+      (err: unknown) => err instanceof KernelDecisionError && err.code === "CHANNEL_UNAVAILABLE",
+    );
+    const archivedMention = resolveMentions({
+      body: "Ping @#backend",
+      author: "human",
+      members: st.swarms["s-ch"].members,
+      channels: st.swarms["s-ch"].channels,
+    });
+    assert.deepEqual(archivedMention, []);
+  });
+
+  it("treats coordinator [done] post as dormant and diagnoses unaddressed worker posts and failed turns", () => {
+    // 1) [done] dormancy
+    let st = createInitialStoreState();
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "CreateSwarm",
+        swarmId: "s-done",
+        title: "Dormancy",
+        goal: "Test [done] dormancy",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+        limits: { stallGraceMs: 500 },
+      },
+      1000,
+      "c1",
+    ));
+    const claim1 = runPure(
+      st,
+      { type: "ClaimNextTurn", swarmId: "s-done", memberName: "coordinator", turnTokenHash: "h1" },
+      1010,
+      "t1",
+    );
+    st = claim1.state;
+    const t1 = claim1.events.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(t1.type, "TurnClaimed");
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "PostMessage",
+        swarmId: "s-done",
+        actor: "coordinator",
+        actorTurnId: t1.payload.turn.turnId,
+        body: "[done] Delivered summary to user; standing by.",
+      },
+      1020,
+      "p1",
+    ));
+    ({ state: st } = runPure(
+      st,
+      { type: "CompleteTurn", swarmId: "s-done", turnId: t1.payload.turn.turnId, memberName: "coordinator" },
+      1030,
+      "d1",
+    ));
+
+    // Even far past stallGraceMs, [done] keeps swarm dormant with zero false stall!
+    const dormantCheck = runPure(st, { type: "CheckQuiescenceStall", swarmId: "s-done" }, 9000, "st-dorm");
+    assert.equal(dormantCheck.events.length, 0);
+
+    // 2) Unaddressed worker post + failed latest turn diagnosis citing #seq
+    let st2 = createInitialStoreState();
+    ({ state: st2 } = runPure(
+      st2,
+      {
+        type: "CreateSwarm",
+        swarmId: "s-diag",
+        title: "Stall Diagnosis",
+        goal: "Diagnose stalls",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+        limits: { stallGraceMs: 500 },
+      },
+      1000,
+      "c2",
+    ));
+    const cClaim = runPure(
+      st2,
+      { type: "ClaimNextTurn", swarmId: "s-diag", memberName: "coordinator", turnTokenHash: "hc1" },
+      1010,
+      "tc1",
+    );
+    st2 = cClaim.state;
+    const tc1 = cClaim.events.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(tc1.type, "TurnClaimed");
+    ({ state: st2 } = runPure(
+      st2,
+      {
+        type: "AddMembers",
+        swarmId: "s-diag",
+        actor: "coordinator",
+        actorTurnId: tc1.payload.turn.turnId,
+        baseName: "w",
+        profile: "prof-b",
+        brief: "Do work",
+        workspaceMode: "inherit",
+        n: 2,
+      },
+      1020,
+      "aw",
+    ));
+    ({ state: st2 } = runPure(
+      st2,
+      { type: "CompleteTurn", swarmId: "s-diag", turnId: tc1.payload.turn.turnId, memberName: "coordinator" },
+      1030,
+      "dc1",
+    ));
+
+    // w-1 claims, posts an UNADDRESSED update (forgot @coordinator), and completes
+    const w1Claim = runPure(
+      st2,
+      { type: "ClaimNextTurn", swarmId: "s-diag", memberName: "w-1", turnTokenHash: "hw1" },
+      1040,
+      "tw1",
+    );
+    st2 = w1Claim.state;
+    const tw1 = w1Claim.events.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(tw1.type, "TurnClaimed");
+    const unaddressedRes = runPure(
+      st2,
+      {
+        type: "PostMessage",
+        swarmId: "s-diag",
+        actor: "w-1",
+        actorTurnId: tw1.payload.turn.turnId,
+        body: "Finished my part without tagging anyone",
+      },
+      1050,
+      "pw1",
+    );
+    st2 = unaddressedRes.state;
+    const unaddressedSeq = unaddressedRes.events.find((e) => e.type === "BoardPosted")!.payload.post.seq;
+    ({ state: st2 } = runPure(
+      st2,
+      { type: "CompleteTurn", swarmId: "s-diag", turnId: tw1.payload.turn.turnId, memberName: "w-1" },
+      1060,
+      "dw1",
+    ));
+
+    // w-2 claims and FAILS its latest turn
+    const w2Claim = runPure(
+      st2,
+      { type: "ClaimNextTurn", swarmId: "s-diag", memberName: "w-2", turnTokenHash: "hw2" },
+      1070,
+      "tw2",
+    );
+    st2 = w2Claim.state;
+    const tw2 = w2Claim.events.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(tw2.type, "TurnClaimed");
+    ({ state: st2 } = runPure(
+      st2,
+      {
+        type: "FailTurn",
+        swarmId: "s-diag",
+        turnId: tw2.payload.turn.turnId,
+        memberName: "w-2",
+        error: "rate_limit_exceeded",
+        resetState: "waiting",
+      },
+      1080,
+      "fw2",
+    ));
+
+    const diagRes = runPure(st2, { type: "CheckQuiescenceStall", swarmId: "s-diag" }, 3000, "st-diag");
+    const noticeEv = diagRes.events.find((e) => e.type === "BoardPosted");
+    assert.ok(noticeEv && noticeEv.type === "BoardPosted");
+    assert.match(noticeEv.payload.post.body, /@coordinator \[KERNEL STALL NOTICE\]/);
+    assert.match(noticeEv.payload.post.body, new RegExp(`#${unaddressedSeq}`));
+    assert.match(noticeEv.payload.post.body, /@w-1/);
+    assert.match(noticeEv.payload.post.body, /@w-2/);
+    assert.match(noticeEv.payload.post.body, /rate_limit_exceeded/);
+  });
+
+  it("provides zero-cost reactive waitForBoard long-poll, HTTP group kill & channels, and MCP swarm_wait", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-http-parity-"));
+    const store = new EventSourcedStore(tmpDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      const { swarmId } = await client.createSwarm({
+        swarmId: "s-wait",
+        title: "Reactive Wait",
+        goal: "Verify HTTP & MCP parity",
+        rootWorkspace: tmpDir,
+        coordinatorProfile: "prof-a",
+      });
+
+      // Verify MCP_TOOLS includes swarm_wait as 3rd tool
+      assert.equal(MCP_TOOLS.length, 3);
+      assert.equal(MCP_TOOLS[2].name, "swarm_wait");
+
+      // Create channel via HTTP action:"channel" and add sharded workers subscribed to it
+      const chCreate = await client.action(swarmId, {
+        action: "channel",
+        actor: "coordinator",
+        op: "create",
+        channel: "ops",
+        topic: "Ops work",
+      });
+      assert.equal(chCreate.ok, true);
+
+      await client.action(swarmId, {
+        action: "add",
+        actor: "coordinator",
+        name: "runner",
+        brief: "Run ops",
+        channels: ["ops"],
+        n: 2,
+      });
+
+      // Immediate return when matching posts seq > 0 already exist
+      const immediate = await client.waitForBoard(swarmId, {
+        since: 0,
+        member: "runner-1",
+        mentionsOnly: true,
+        timeoutMs: 2000,
+      });
+      assert.equal(immediate.ok, true);
+      assert.equal(immediate.timedOut, false);
+      assert.ok(immediate.posts.length >= 1);
+      assert.ok(immediate.posts.every((p) => p.mentions.includes("runner-1")));
+
+      const baselineSeq = immediate.latestSeq;
+
+      // Reactive wakeup: start long-poll, post non-matching message first, then matching @#ops post
+      const waitPromise = client.waitForBoard(swarmId, {
+        since: baselineSeq,
+        member: "runner-1",
+        mentionsOnly: true,
+        timeoutMs: 5000,
+      });
+
+      setTimeout(() => {
+        void client
+          .action(swarmId, {
+            action: "post",
+            actor: "coordinator",
+            body: "Unrelated chatter without mention",
+          })
+          .then(() =>
+            client.action(swarmId, {
+              action: "post",
+              actor: "coordinator",
+              channel: "ops",
+              body: "@#ops wake up now",
+            }),
+          );
+      }, 40);
+
+      const startedAt = Date.now();
+      const woke = await waitPromise;
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(woke.ok, true);
+      assert.equal(woke.timedOut, false);
+      assert.equal(woke.posts.length, 1);
+      assert.equal(woke.posts[0].channel, "ops");
+      assert.match(woke.posts[0].body, /@#ops wake up now/);
+      assert.ok(elapsedMs < 2500, `Expected reactive wakeup quickly, took ${elapsedMs}ms`);
+
+      // Timeout returns timedOut: true with empty posts
+      const timedOutRes = await client.waitForBoard(swarmId, {
+        since: woke.latestSeq,
+        member: "runner-1",
+        mentionsOnly: true,
+        timeoutMs: 60,
+      });
+      assert.equal(timedOutRes.ok, true);
+      assert.equal(timedOutRes.timedOut, true);
+      assert.deepEqual(timedOutRes.posts, []);
+      assert.equal(timedOutRes.latestSeq, woke.latestSeq);
+
+      // MCP swarm_wait tool call works end-to-end
+      const mcpWait = await executeSwarmToolCall(
+        { client, defaultSwarmId: swarmId },
+        "swarm_wait",
+        { since: baselineSeq, member: "runner-2", mentionsOnly: true, timeoutMs: 1000 },
+      );
+      assert.equal(mcpWait.isError ?? false, false);
+      const parsedMcpWait = JSON.parse(mcpWait.text) as { timedOut: boolean; posts: Array<{ channel: string }> };
+      assert.equal(parsedMcpWait.timedOut, false);
+      assert.equal(parsedMcpWait.posts[0].channel, "ops");
+
+      // HTTP group kill terminates both runner-1 and runner-2
+      const killRes = await client.action(swarmId, {
+        action: "kill",
+        actor: "coordinator",
+        name: "runner",
+      });
+      assert.equal(killRes.ok, true);
+      assert.deepEqual(killRes.result?.killed, ["runner-1", "runner-2"]);
+      const afterSwarm = await client.getSwarm(swarmId);
+      assert.equal(afterSwarm.members["runner-1"].state, "killed");
+      assert.equal(afterSwarm.members["runner-2"].state, "killed");
+    } finally {
+      await server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

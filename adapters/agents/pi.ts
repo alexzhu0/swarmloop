@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildTurnEnv,
+  resolveToolProgram,
   spawnProcess,
   tailText,
   type AgentAdapter,
@@ -23,27 +24,55 @@ export interface PiInvocation {
   copiedForkFrom?: string;
 }
 
-export function buildPiInvocation(input: AgentTurnInput): PiInvocation {
+export function resolvePiProgram(
+  configuredProgram?: string,
+  options?: { pathEnv?: string; fallbackPaths?: string[] },
+): string {
+  return resolveToolProgram("pi", configuredProgram, options);
+}
+
+export function buildPiInvocation(
+  input: AgentTurnInput,
+  options?: { pathEnv?: string; fallbackPaths?: string[] },
+): PiInvocation {
   const sessionsDir = path.join(path.resolve(input.stateDir), "sessions");
   const sessionFile =
     input.sessionRef?.sessionFile ??
     path.join(sessionsDir, `${input.swarmId}--${input.memberName}.pi.jsonl`);
 
-  const program = input.profile.program ?? "pi";
+  const program = resolvePiProgram(input.profile.program, {
+    pathEnv: options?.pathEnv ?? input.profile.env?.PATH,
+    fallbackPaths: options?.fallbackPaths,
+  });
   const cfg = input.profile.config ?? {};
   const autoExtension = cfg.autoExtension !== false;
   const extensionPath =
     typeof cfg.extensionPath === "string" ? cfg.extensionPath : DEFAULT_PI_EXTENSION_PATH;
   const model = input.model ?? input.profile.model;
+  const provider = typeof cfg.provider === "string" && cfg.provider.trim() ? cfg.provider.trim() : undefined;
 
   const args: string[] = ["--print", "--session", sessionFile];
   if (autoExtension) {
     args.push("-e", extensionPath);
   }
+  if (provider) {
+    args.push("--provider", provider);
+  }
   if (model) {
     args.push("--model", model);
   }
-  args.push(input.prompt);
+  if (Array.isArray(cfg.extraArgs)) {
+    for (const extra of cfg.extraArgs) {
+      if (typeof extra === "string" && extra.length > 0) {
+        args.push(extra);
+      }
+    }
+  }
+  if (input.prompt.startsWith("-")) {
+    args.push("--", input.prompt);
+  } else {
+    args.push(input.prompt);
+  }
 
   return {
     program,

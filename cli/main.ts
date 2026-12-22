@@ -83,16 +83,17 @@ function printHelp(): void {
 Usage:
   swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json]
   swarmloop demo
-  swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex]
-  swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
-  swarmloop post --swarm <id> [--as human|coordinator] "Message mentioning @member"
+  swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh]
+  swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
+  swarmloop post --swarm <id> [--as human|coordinator] [--channel main] "Message mentioning @member"
   swarmloop ask --swarm <id> --key <k> --title "..." --text "..." --options "Opt A" --options "Opt B"
   swarmloop answer --swarm <id> --card <cardId> --option "Opt A"
   swarmloop model --swarm <id> --name <worker|group|all> --profile <newProfile> [--model <m>] [--reason "..."]
-  swarmloop kill --swarm <id> --name <worker> [--merge | --discard]
+  swarmloop kill --swarm <id> --name <worker|group> [--merge | --discard]
   swarmloop complete --swarm <id> --summary "..."
   swarmloop status [--swarm <id>]
   swarmloop board --swarm <id> [--since 0]
+  swarmloop wait --swarm <id> [--since 0] [--as <member>] [--all] [--timeout 30000]
   swarmloop why <swarmId> [turnId]
   swarmloop mcp
 `);
@@ -225,6 +226,7 @@ export async function runCli(argv: string[]): Promise<void> {
         model: getStr(flags, "model"),
         workspace: (getStr(flags, "workspace") as WorkspaceMode | undefined) ?? "inherit",
         fork: getStr(flags, "fork"),
+        channels: getArr(flags, "channels") ?? getArr(flags, "channel"),
         n: nStr ? Number.parseInt(nStr, 10) : undefined,
         tasks: getArr(flags, "tasks"),
       });
@@ -242,6 +244,7 @@ export async function runCli(argv: string[]): Promise<void> {
         action: "post",
         actor: getStr(flags, "as"),
         body,
+        channel: getStr(flags, "channel"),
       });
       console.log(JSON.stringify({ ok: res.ok }, null, 2));
       return;
@@ -359,8 +362,28 @@ export async function runCli(argv: string[]): Promise<void> {
       const since = Number.parseInt(getStr(flags, "since") ?? "0", 10);
       const swarm = await client.getSwarm(swarmId);
       for (const post of swarm.board.filter((p) => p.seq > since)) {
-        console.log(`#${post.seq} [${post.author} · ${post.kind} · hop=${post.causalHop}] ${post.body}`);
+        const chTag = post.channel && post.channel !== "main" ? ` #${post.channel}` : "";
+        console.log(`#${post.seq} [${post.author}${chTag} · ${post.kind} · hop=${post.causalHop}] ${post.body}`);
       }
+      return;
+    }
+
+    case "wait": {
+      const client = makeClient(flags);
+      const swarmId = getStr(flags, "swarm") ?? positionals[0] ?? process.env.SWARMLOOP_SWARM_ID;
+      if (!swarmId) throw new Error("Missing --swarm");
+      const since = Number.parseInt(getStr(flags, "since") ?? "0", 10);
+      const member = getStr(flags, "as") ?? getStr(flags, "member");
+      const timeoutStr = getStr(flags, "timeout") ?? getStr(flags, "timeout-ms");
+      const timeoutMs = timeoutStr !== undefined ? Number.parseInt(timeoutStr, 10) : 30_000;
+      const mentionsOnly = flags.all === true ? false : member ? true : false;
+      const res = await client.waitForBoard(swarmId, {
+        since,
+        member,
+        mentionsOnly,
+        timeoutMs,
+      });
+      console.log(JSON.stringify(res, null, 2));
       return;
     }
 

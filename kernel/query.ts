@@ -1,9 +1,15 @@
 import type { BoardPost, LedgerEvent, MemberState, SwarmState, TurnRecord } from "./types.ts";
 
+export function isPostVisibleToMember(post: BoardPost, member: MemberState): boolean {
+  if (member.role === "coordinator" || member.name === "coordinator") return true;
+  const ch = post.channel || "main";
+  return ch === "main" || member.channels.includes(ch) || post.mentions.includes(member.name);
+}
+
 export function getMemberUnreadPosts(swarm: SwarmState, memberName: string): BoardPost[] {
   const member = swarm.members[memberName];
   if (!member) return [];
-  return swarm.board.filter((p) => p.seq > member.boardCursor);
+  return swarm.board.filter((p) => p.seq > member.boardCursor && isPostVisibleToMember(p, member));
 }
 
 export function listReadyMembers(swarm: SwarmState): string[] {
@@ -127,7 +133,14 @@ export function explainWhy(
         const p = ev.payload.post;
         const snippet = p.body.replace(/\s+/g, " ").slice(0, 96);
         const mTag = p.mentions.length > 0 ? ` -> @${p.mentions.join(" @")}` : "";
-        lines.push(`  ${ts} [POST #${p.seq}] ${p.author}${mTag} (hop=${p.causalHop}): ${snippet}`);
+        const chTag = p.channel && p.channel !== "main" ? ` [#${p.channel}]` : "";
+        lines.push(`  ${ts} [POST #${p.seq}]${chTag} ${p.author}${mTag} (hop=${p.causalHop}): ${snippet}`);
+        break;
+      }
+      case "ChannelUpdated": {
+        const p = ev.payload;
+        const detail = p.memberName ? ` @${p.memberName}` : p.topic ? ` (${p.topic})` : "";
+        lines.push(`  ${ts} [CHANNEL] ${p.actor} ${p.op} #${p.channel}${detail}`);
         break;
       }
       case "TurnClaimed": {

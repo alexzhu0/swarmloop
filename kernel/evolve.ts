@@ -4,6 +4,7 @@ function cloneSwarm(swarm: SwarmState): SwarmState {
   return {
     ...swarm,
     limits: { ...swarm.limits },
+    channels: { ...swarm.channels },
     members: { ...swarm.members },
     board: swarm.board.slice(),
     cards: { ...swarm.cards },
@@ -26,6 +27,15 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         createdAtMs: event.timestampMs,
         updatedAtMs: event.timestampMs,
         limits: { ...p.limits },
+        channels: {
+          main: {
+            name: "main",
+            topic: "Primary coordination channel",
+            creator: "kernel",
+            archived: false,
+            createdAtMs: event.timestampMs,
+          },
+        },
         members: {
           coordinator: {
             name: "coordinator",
@@ -36,6 +46,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
             workspaceMode: "inherit",
             workspacePath: p.rootWorkspace,
             brief: `Coordinate swarm goal: ${p.goal}`,
+            channels: ["main"],
             state: "waiting",
             boardCursor: 0,
             activeTurnId: null,
@@ -71,6 +82,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
       const swarm = cloneSwarm(prev);
       swarm.members[event.payload.member.name] = {
         ...event.payload.member,
+        channels: event.payload.member.channels.slice(),
         usage: { ...event.payload.member.usage },
       };
       swarm.updatedAtMs = event.timestampMs;
@@ -288,6 +300,60 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
       swarm.consecutiveStallNotifications += 1;
       swarm.updatedAtMs = event.timestampMs;
       swarm.lastActivityAtMs = event.timestampMs;
+      nextSwarms[event.swarmId] = swarm;
+      break;
+    }
+
+    case "ChannelUpdated": {
+      const prev = state.swarms[event.swarmId];
+      if (!prev) break;
+      const swarm = cloneSwarm(prev);
+      const p = event.payload;
+      switch (p.op) {
+        case "create": {
+          swarm.channels[p.channel] = {
+            name: p.channel,
+            topic: p.topic ?? "",
+            creator: p.actor,
+            archived: false,
+            createdAtMs: event.timestampMs,
+          };
+          break;
+        }
+        case "subscribe": {
+          if (p.memberName && swarm.members[p.memberName]) {
+            const member = swarm.members[p.memberName];
+            if (!member.channels.includes(p.channel)) {
+              swarm.members[member.name] = {
+                ...member,
+                channels: [...member.channels, p.channel],
+              };
+            }
+          }
+          break;
+        }
+        case "unsubscribe": {
+          if (p.memberName && swarm.members[p.memberName]) {
+            const member = swarm.members[p.memberName];
+            swarm.members[member.name] = {
+              ...member,
+              channels: member.channels.filter((ch) => ch !== p.channel),
+            };
+          }
+          break;
+        }
+        case "archive": {
+          const existing = swarm.channels[p.channel];
+          if (existing) {
+            swarm.channels[p.channel] = {
+              ...existing,
+              archived: true,
+            };
+          }
+          break;
+        }
+      }
+      swarm.updatedAtMs = event.timestampMs;
       nextSwarms[event.swarmId] = swarm;
       break;
     }

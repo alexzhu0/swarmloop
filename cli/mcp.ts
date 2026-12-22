@@ -19,13 +19,13 @@ export const MCP_TOOLS = [
   {
     name: "swarm",
     description:
-      "Manage the multi-agent swarm roster and lifecycle: status, models, add (single, n copies, or sharded tasks, with optional git worktree isolation or fork), model (hot-swap runtime profile/model), kill (with landing check / merge), title, and complete.",
+      "Manage the multi-agent swarm roster, channels, and lifecycle: status, models, add (single, n copies, or sharded tasks, with optional git worktree isolation, fork, or channels), model (hot-swap runtime profile/model), kill (single or group prefix with landing check / merge), title, channel (create/subscribe/unsubscribe/archive/list), and complete.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "models", "add", "model", "kill", "title", "complete"],
+          enum: ["status", "models", "add", "model", "kill", "title", "channel", "complete"],
           description: "Swarm lifecycle action to perform.",
         },
         swarmId: {
@@ -56,6 +56,28 @@ export const MCP_TOOLS = [
         fork: {
           type: "string",
           description: "Optional existing member name to fork context/session from.",
+        },
+        channels: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional area channels to subscribe new workers to (for action:'add').",
+        },
+        op: {
+          type: "string",
+          enum: ["create", "subscribe", "unsubscribe", "archive", "list"],
+          description: "Channel operation (for action:'channel').",
+        },
+        channel: {
+          type: "string",
+          description: "Channel name without '#' (for action:'channel').",
+        },
+        topic: {
+          type: "string",
+          description: "Channel topic description (for action:'channel', op:'create').",
+        },
+        member: {
+          type: "string",
+          description: "Target member name (for action:'channel', op:'subscribe'|'unsubscribe').",
         },
         n: {
           type: "integer",
@@ -107,7 +129,11 @@ export const MCP_TOOLS = [
         },
         message: {
           type: "string",
-          description: "Message body to post on the shared board (use @name to wake members).",
+          description: "Message body to post on the shared board (use @name, @group, or @#channel to wake members).",
+        },
+        channel: {
+          type: "string",
+          description: "Optional channel name (default 'main') for post, or filter channel for read.",
         },
         mentions: {
           type: "array",
@@ -137,6 +163,37 @@ export const MCP_TOOLS = [
         },
       },
       required: ["action"],
+    },
+  },
+  {
+    name: "swarm_wait",
+    description:
+      "Sleep at zero cost until new matching board posts arrive after `since` (reactive long-poll, capped at 30000ms). Returns immediately if matching posts already exist.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: {
+          type: "string",
+          description: "Target swarm ID (defaults to SWARMLOOP_SWARM_ID env var).",
+        },
+        since: {
+          type: "integer",
+          description: "Highest board sequence number already seen (returns posts with seq > since).",
+        },
+        member: {
+          type: "string",
+          description: "Optional member name to scope channel visibility and @mention matching.",
+        },
+        mentionsOnly: {
+          type: "boolean",
+          description: "When true (default when member is set), wake only on posts mentioning the member.",
+        },
+        timeoutMs: {
+          type: "integer",
+          description: "Maximum wait time in milliseconds (capped at 30000).",
+        },
+      },
+      required: ["since"],
     },
   },
 ] as const;
@@ -180,6 +237,7 @@ export async function executeSwarmToolCall(
             state: m.state,
             workspaceMode: m.workspaceMode,
             branchName: m.branchName,
+            channels: m.channels,
             turnCount: m.turnCount,
           }));
           return {
@@ -188,6 +246,7 @@ export async function executeSwarmToolCall(
                 swarmId: swarm.swarmId,
                 title: swarm.title,
                 status: swarm.status,
+                channels: Object.values(swarm.channels ?? {}),
                 roster,
                 openCards: Object.values(swarm.cards).filter((c) => c.status === "open"),
                 boardLength: swarm.board.length,
@@ -206,6 +265,7 @@ export async function executeSwarmToolCall(
             model: typeof args.model === "string" ? args.model : undefined,
             workspace: (args.workspace as WorkspaceMode | undefined) ?? "inherit",
             fork: typeof args.fork === "string" ? args.fork : undefined,
+            channels: Array.isArray(args.channels) ? args.channels.map(String) : undefined,
             n: typeof args.n === "number" ? args.n : undefined,
             tasks: Array.isArray(args.tasks) ? args.tasks.map(String) : undefined,
           });
@@ -238,6 +298,22 @@ export async function executeSwarmToolCall(
           });
           return { text: JSON.stringify({ ok: true }) };
         }
+        case "channel": {
+          const op = String(args.op ?? "list") as
+            | "create"
+            | "subscribe"
+            | "unsubscribe"
+            | "archive"
+            | "list";
+          const res = await ctx.client.action(swarmId, {
+            action: "channel",
+            op,
+            channel: typeof args.channel === "string" ? args.channel : undefined,
+            topic: typeof args.topic === "string" ? args.topic : undefined,
+            member: typeof args.member === "string" ? args.member : undefined,
+          });
+          return { text: JSON.stringify(res.result ?? { ok: res.ok }, null, 2) };
+        }
         case "complete": {
           await ctx.client.action(swarmId, {
             action: "complete",
@@ -261,13 +337,20 @@ export async function executeSwarmToolCall(
       if (action === "read") {
         const swarm = await ctx.client.getSwarm(swarmId);
         const sinceSeq = typeof args.sinceSeq === "number" ? args.sinceSeq : 0;
-        const posts = swarm.board.filter((p) => p.seq > sinceSeq);
+        const filterChannel =
+          typeof args.channel === "string" && args.channel.trim()
+            ? args.channel.trim().replace(/^#/, "")
+            : undefined;
+        const posts = swarm.board.filter(
+          (p) => p.seq > sinceSeq && (!filterChannel || (p.channel || "main") === filterChannel),
+        );
         return { text: JSON.stringify(posts, null, 2) };
       }
       if (action === "post") {
         await ctx.client.action(swarmId, {
           action: "post",
           body: String(args.message ?? ""),
+          channel: typeof args.channel === "string" ? args.channel : undefined,
           mentions: Array.isArray(args.mentions) ? args.mentions.map(String) : undefined,
         });
         return { text: JSON.stringify({ ok: true }) };
@@ -288,6 +371,23 @@ export async function executeSwarmToolCall(
         };
       }
       return { text: `Unknown swarm_board action '${action}'.`, isError: true };
+    }
+
+    if (toolName === "swarm_wait") {
+      if (!swarmId) {
+        return {
+          text: "Missing swarmId (provide swarmId argument or set SWARMLOOP_SWARM_ID).",
+          isError: true,
+        };
+      }
+      const since = typeof args.since === "number" ? args.since : 0;
+      const res = await ctx.client.waitForBoard(swarmId, {
+        since,
+        member: typeof args.member === "string" ? args.member : undefined,
+        mentionsOnly: typeof args.mentionsOnly === "boolean" ? args.mentionsOnly : undefined,
+        timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+      });
+      return { text: JSON.stringify(res, null, 2) };
     }
 
     return { text: `Unknown MCP tool '${toolName}'.`, isError: true };

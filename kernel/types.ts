@@ -53,6 +53,16 @@ export interface TokenUsage {
   costUsd?: number;
 }
 
+export interface ChannelInfo {
+  name: string;
+  topic: string;
+  creator: string;
+  archived: boolean;
+  createdAtMs: number;
+}
+
+export type ChannelOp = "create" | "subscribe" | "unsubscribe" | "archive";
+
 export interface MemberState {
   name: string;
   role: "coordinator" | "worker";
@@ -66,6 +76,7 @@ export interface MemberState {
   brief: string;
   taskSlice?: string;
   forkFrom?: string;
+  channels: string[];
   state: MemberLifecycle;
   boardCursor: number;
   activeTurnId: string | null;
@@ -97,6 +108,7 @@ export interface BoardPost {
   author: string;
   trustTier: TrustTier;
   kind: BoardPostKind;
+  channel: string;
   body: string;
   mentions: string[];
   causalHop: number;
@@ -165,6 +177,7 @@ export interface SwarmState {
   createdAtMs: number;
   updatedAtMs: number;
   limits: SwarmLimits;
+  channels: Record<string, ChannelInfo>;
   members: Record<string, MemberState>;
   board: BoardPost[];
   cards: Record<string, ApprovalCard>;
@@ -306,6 +319,16 @@ export type LedgerEvent =
       };
     })
   | (LedgerEventBase & {
+      type: "ChannelUpdated";
+      payload: {
+        actor: string;
+        op: ChannelOp;
+        channel: string;
+        topic?: string;
+        memberName?: string;
+      };
+    })
+  | (LedgerEventBase & {
       type: "SwarmCompleted";
       payload: {
         actor: string;
@@ -356,6 +379,7 @@ export type KernelCommand =
       brief: string;
       workspaceMode: WorkspaceMode;
       forkFrom?: string;
+      channels?: string[];
       n?: number;
       tasks?: string[];
       provisioned?: AddMemberProvisionedSpec[];
@@ -382,6 +406,7 @@ export type KernelCommand =
       actor: string;
       actorTurnId?: string;
       body: string;
+      channel?: string;
       kind?: BoardPostKind;
       attachments?: DataAttachment[];
       explicitMentions?: string[];
@@ -440,6 +465,15 @@ export type KernelCommand =
   | {
       type: "CheckQuiescenceStall";
       swarmId: string;
+    }
+  | {
+      type: "ManageChannel";
+      swarmId: string;
+      actor: string;
+      op: ChannelOp;
+      channel: string;
+      topic?: string;
+      memberName?: string;
     }
   | {
       type: "CompleteSwarm";

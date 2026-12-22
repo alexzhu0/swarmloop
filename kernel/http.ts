@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import { expandMemberNames } from "./mentions.ts";
-import { explainWhy, getMemberByTurnTokenHash } from "./query.ts";
+import { expandMemberNames, isGroupMemberMatch } from "./mentions.ts";
+import { explainWhy, getMemberByTurnTokenHash, isPostVisibleToMember } from "./query.ts";
 import { EventSourcedStore, hashTurnToken } from "./store.ts";
 import {
   KernelDecisionError,
   type AddMemberProvisionedSpec,
+  type BoardPost,
+  type ChannelOp,
   type LedgerEvent,
+  type MemberState,
   type SwarmState,
   type WorkspaceMode,
 } from "./types.ts";
@@ -124,6 +127,7 @@ export async function startKernelHttpServer(
   const port = options.port ?? 7788;
   const store = options.store;
   const sseClients = new Set<ServerResponse>();
+  const waitCleanups = new Set<() => void>();
 
   const unsubscribe = store.subscribe((events: LedgerEvent[]) => {
     if (sseClients.size === 0) return;
@@ -238,6 +242,166 @@ export async function startKernelHttpServer(
         return;
       }
 
+      const waitMatch = /^\/v1\/swarms\/([^/]+)\/wait$/.exec(pathname);
+      if (method === "GET" && waitMatch) {
+        const swarmId = decodeURIComponent(waitMatch[1]);
+        const swarm = store.getState().swarms[swarmId];
+        if (!swarm) {
+          sendError(res, 404, "SWARM_NOT_FOUND", `Swarm '${swarmId}' not found.`);
+          return;
+        }
+
+        const sinceParam = parsedUrl.searchParams.get("since");
+        const since = sinceParam !== null ? Number.parseInt(sinceParam, 10) : 0;
+        if (!Number.isInteger(since) || since < 0) {
+          throw new ValidationError("Query parameter 'since' must be a non-negative integer.");
+        }
+
+        let memberName = parsedUrl.searchParams.get("member")?.trim() || undefined;
+        if (!memberName) {
+          const authHeader = req.headers.authorization;
+          if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+            const auth = resolveActorFromRequest(req, swarm);
+            if (auth.isTurnAuthenticated) {
+              memberName = auth.actor;
+            }
+          }
+        }
+
+        const mentionsOnlyParam = parsedUrl.searchParams.get("mentionsOnly");
+        const mentionsOnly =
+          mentionsOnlyParam === "false"
+            ? false
+            : mentionsOnlyParam === "true"
+              ? true
+              : Boolean(memberName);
+
+        const timeoutParam = parsedUrl.searchParams.get("timeoutMs");
+        const parsedTimeout = timeoutParam !== null ? Number.parseInt(timeoutParam, 10) : 30000;
+        if (timeoutParam !== null && (!Number.isInteger(parsedTimeout) || parsedTimeout < 0)) {
+          throw new ValidationError("Query parameter 'timeoutMs' must be a non-negative integer.");
+        }
+        const timeoutMs = Math.min(30000, Math.max(0, parsedTimeout));
+
+        const findMatchingPosts = (targetSwarm: SwarmState): BoardPost[] => {
+          const memberObj = memberName ? targetSwarm.members[memberName] : undefined;
+          return targetSwarm.board.filter((p) => {
+            if (p.seq <= since) return false;
+            if (memberName) {
+              if (memberObj && !isPostVisibleToMember(p, memberObj)) return false;
+              if (mentionsOnly) {
+                return p.mentions.includes(memberName);
+              }
+              return true;
+            }
+            if (mentionsOnly) {
+              return p.mentions.length > 0;
+            }
+            return true;
+          });
+        };
+
+        const initialMatches = findMatchingPosts(swarm);
+        if (initialMatches.length > 0) {
+          sendJson(res, 200, {
+            ok: true,
+            timedOut: false,
+            posts: initialMatches,
+            latestSeq: swarm.board.length,
+          });
+          return;
+        }
+
+        if (timeoutMs === 0) {
+          sendJson(res, 200, {
+            ok: true,
+            timedOut: true,
+            posts: [],
+            latestSeq: swarm.board.length,
+          });
+          return;
+        }
+
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let unsubWait: (() => void) | undefined;
+
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          if (unsubWait) {
+            unsubWait();
+            unsubWait = undefined;
+          }
+          waitCleanups.delete(abortOnServerClose);
+        };
+
+        const abortOnServerClose = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          try {
+            if (!res.writableEnded) {
+              sendJson(res, 200, {
+                ok: true,
+                timedOut: true,
+                posts: [],
+                latestSeq: store.getState().swarms[swarmId]?.board.length ?? 0,
+              });
+            }
+          } catch {
+            // ignore
+          }
+        };
+
+        waitCleanups.add(abortOnServerClose);
+
+        unsubWait = store.subscribe((_events, nextState) => {
+          if (settled) return;
+          const curSwarm = nextState.swarms[swarmId];
+          if (!curSwarm) {
+            settled = true;
+            cleanup();
+            sendJson(res, 200, { ok: true, timedOut: true, posts: [], latestSeq: 0 });
+            return;
+          }
+          const matches = findMatchingPosts(curSwarm);
+          if (matches.length > 0) {
+            settled = true;
+            cleanup();
+            sendJson(res, 200, {
+              ok: true,
+              timedOut: false,
+              posts: matches,
+              latestSeq: curSwarm.board.length,
+            });
+          }
+        });
+
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const curSwarm = store.getState().swarms[swarmId];
+          sendJson(res, 200, {
+            ok: true,
+            timedOut: true,
+            posts: [],
+            latestSeq: curSwarm ? curSwarm.board.length : 0,
+          });
+        }, timeoutMs);
+        timer.unref?.();
+
+        req.on("close", () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+        });
+        return;
+      }
+
       const whyMatch = /^\/v1\/swarms\/([^/]+)\/why$/.exec(pathname);
       if (method === "GET" && whyMatch) {
         const swarmId = decodeURIComponent(whyMatch[1]);
@@ -299,6 +463,7 @@ export async function startKernelHttpServer(
             const model = optionalString(body, "model");
             const workspaceMode: WorkspaceMode = parseWorkspaceMode(body.workspace);
             const forkFrom = optionalString(body, "fork");
+            const channels = optionalStringArray(body, "channels");
             const n = optionalPositiveInt(body, "n");
             const tasks = optionalStringArray(body, "tasks");
 
@@ -338,6 +503,7 @@ export async function startKernelHttpServer(
                 brief,
                 workspaceMode,
                 forkFrom,
+                channels,
                 n,
                 tasks,
                 provisioned,
@@ -350,6 +516,7 @@ export async function startKernelHttpServer(
 
           case "post": {
             const text = requireString(body, "body");
+            const channel = optionalString(body, "channel");
             const explicitMentions = optionalStringArray(body, "mentions");
             const events = store.dispatch(
               {
@@ -358,6 +525,7 @@ export async function startKernelHttpServer(
                 actor: auth.actor,
                 actorTurnId: auth.turnId,
                 body: text,
+                channel,
                 explicitMentions,
               },
               { idempotencyKey },
@@ -392,38 +560,90 @@ export async function startKernelHttpServer(
             const merge = optionalBoolean(body, "merge") ?? false;
             const discard = optionalBoolean(body, "discard") ?? false;
             const reason = optionalString(body, "reason");
-            const target = swarm.members[targetName];
-            if (!target) {
+            const exact = swarm.members[targetName];
+            const canKill = (m: MemberState) =>
+              m.role !== "coordinator" &&
+              (auth.actor === "human" || auth.actor === "coordinator" || m.parentName === auth.actor);
+
+            if (exact) {
+              if (exact.role === "coordinator") {
+                sendError(res, 403, "FORBIDDEN_ACTION", "Cannot kill the coordinator.");
+                return;
+              }
+              if (!canKill(exact)) {
+                sendError(
+                  res,
+                  403,
+                  "FORBIDDEN_OWNERSHIP",
+                  `Actor '${auth.actor}' cannot kill '${targetName}'.`,
+                );
+                return;
+              }
+              if (exact.state === "killed") {
+                sendJson(res, 200, { ok: true, events: [], result: { killed: [] } });
+                return;
+              }
+
+              const teardown = teardownWorkspace({
+                rootWorkspace: swarm.rootWorkspace,
+                workspacePath: exact.workspacePath,
+                branchName: exact.branchName,
+                mode: exact.workspaceMode,
+                merge,
+                discard,
+                memberName: exact.name,
+              });
+
+              const events = store.dispatch(
+                {
+                  type: "KillMember",
+                  swarmId,
+                  actor: auth.actor,
+                  targetName,
+                  reason:
+                    reason ??
+                    (teardown.merged
+                      ? `merged ${teardown.commitsMerged} commit(s)`
+                      : discard
+                        ? "discarded workspace"
+                        : "clean teardown"),
+                },
+                { idempotencyKey },
+              );
+              sendJson(res, 200, { ok: true, events, result: { ...teardown, killed: [exact.name] } });
+              return;
+            }
+
+            const groupMatches = Object.values(swarm.members).filter(
+              (m) => m.role !== "coordinator" && m.state !== "killed" && isGroupMemberMatch(m.name, targetName),
+            );
+            if (groupMatches.length === 0) {
               sendError(res, 404, "MEMBER_NOT_FOUND", `Member '${targetName}' not found.`);
               return;
             }
-            if (target.role === "coordinator") {
-              sendError(res, 403, "FORBIDDEN_ACTION", "Cannot kill the coordinator.");
-              return;
-            }
-            if (
-              auth.actor !== "human" &&
-              auth.actor !== "coordinator" &&
-              target.parentName !== auth.actor
-            ) {
+            const permitted = groupMatches.filter(canKill);
+            if (permitted.length === 0) {
               sendError(
                 res,
                 403,
                 "FORBIDDEN_OWNERSHIP",
-                `Actor '${auth.actor}' cannot kill '${targetName}'.`,
+                `Actor '${auth.actor}' cannot kill group '${targetName}'.`,
               );
               return;
             }
 
-            const teardown = teardownWorkspace({
-              rootWorkspace: swarm.rootWorkspace,
-              workspacePath: target.workspacePath,
-              branchName: target.branchName,
-              mode: target.workspaceMode,
-              merge,
-              discard,
-              memberName: target.name,
-            });
+            const teardowns: Record<string, ReturnType<typeof teardownWorkspace>> = {};
+            for (const target of permitted) {
+              teardowns[target.name] = teardownWorkspace({
+                rootWorkspace: swarm.rootWorkspace,
+                workspacePath: target.workspacePath,
+                branchName: target.branchName,
+                mode: target.workspaceMode,
+                merge,
+                discard,
+                memberName: target.name,
+              });
+            }
 
             const events = store.dispatch(
               {
@@ -431,17 +651,57 @@ export async function startKernelHttpServer(
                 swarmId,
                 actor: auth.actor,
                 targetName,
-                reason:
-                  reason ??
-                  (teardown.merged
-                    ? `merged ${teardown.commitsMerged} commit(s)`
-                    : discard
-                      ? "discarded workspace"
-                      : "clean teardown"),
+                reason: reason ?? (merge ? "merged group workspaces" : discard ? "discarded group workspaces" : "group teardown"),
               },
               { idempotencyKey },
             );
-            sendJson(res, 200, { ok: true, events, result: teardown });
+            sendJson(res, 200, {
+              ok: true,
+              events,
+              result: { killed: permitted.map((m) => m.name), teardowns },
+            });
+            return;
+          }
+
+          case "channel": {
+            const op = requireString(body, "op");
+            if (op === "list") {
+              sendJson(res, 200, {
+                ok: true,
+                events: [],
+                result: { channels: Object.values(swarm.channels) },
+              });
+              return;
+            }
+            if (op !== "create" && op !== "subscribe" && op !== "unsubscribe" && op !== "archive") {
+              throw new ValidationError(
+                `Invalid channel op '${op}': expected create, subscribe, unsubscribe, archive, or list.`,
+              );
+            }
+            const channel = optionalString(body, "channel") ?? optionalString(body, "name");
+            if (!channel) {
+              throw new ValidationError("Field 'channel' must be a non-empty string.");
+            }
+            const topic = optionalString(body, "topic");
+            const memberName = optionalString(body, "member") ?? optionalString(body, "memberName");
+            const events = store.dispatch(
+              {
+                type: "ManageChannel",
+                swarmId,
+                actor: auth.actor,
+                op: op as ChannelOp,
+                channel,
+                topic,
+                memberName,
+              },
+              { idempotencyKey },
+            );
+            const updatedSwarm = store.getState().swarms[swarmId];
+            sendJson(res, 200, {
+              ok: true,
+              events,
+              result: { channels: Object.values(updatedSwarm?.channels ?? {}) },
+            });
             return;
           }
 
@@ -604,6 +864,10 @@ export async function startKernelHttpServer(
     url,
     close: async () => {
       unsubscribe();
+      for (const cleanupWait of Array.from(waitCleanups)) {
+        cleanupWait();
+      }
+      waitCleanups.clear();
       for (const client of sseClients) {
         try {
           client.end();

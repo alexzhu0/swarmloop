@@ -1,7 +1,8 @@
-import type { MemberState } from "./types.ts";
+import type { ChannelInfo, MemberState } from "./types.ts";
 
 const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
-const MENTION_RE = /(?:^|[^\w@./-])@([a-z0-9][a-z0-9_-]{0,23})\b/g;
+const CHANNEL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+const MENTION_RE = /(?:^|[^\w@./-])@(#?[a-z0-9][a-z0-9_-]{0,23})\b/g;
 
 export const RESERVED_NAMES = new Set(["all", "human", "kernel"]);
 
@@ -10,6 +11,20 @@ export function isValidMemberName(name: string): boolean {
   if (RESERVED_NAMES.has(name)) return false;
   if (name === "coordinator" || name.startsWith("coordinator-")) return false;
   return true;
+}
+
+export function normalizeChannelName(raw: string): string {
+  return raw.trim().replace(/^#/, "");
+}
+
+export function isValidChannelName(name: string): boolean {
+  return CHANNEL_NAME_RE.test(name);
+}
+
+export function isGroupMemberMatch(memberName: string, baseName: string): boolean {
+  const prefix = `${baseName}-`;
+  if (!memberName.startsWith(prefix)) return false;
+  return /^\d+$/.test(memberName.slice(prefix.length));
 }
 
 export function expandMemberNames(
@@ -58,13 +73,21 @@ export function resolveMentions(params: {
   explicitMentions?: string[];
   author: string;
   members: Record<string, MemberState>;
+  channels?: Record<string, ChannelInfo>;
 }): string[] {
-  const { body, explicitMentions, author, members } = params;
+  const { body, explicitMentions, author, members, channels } = params;
   const raw = [...extractRawMentions(body), ...(explicitMentions ?? [])];
   const resolved: string[] = [];
   const seen = new Set<string>();
 
   const allowBroadcast = author === "human" || author === "coordinator" || author === "kernel";
+
+  const pushUnique = (name: string) => {
+    if (!seen.has(name)) {
+      seen.add(name);
+      resolved.push(name);
+    }
+  };
 
   for (const token of raw) {
     if (token === "all") {
@@ -72,20 +95,40 @@ export function resolveMentions(params: {
       for (const member of Object.values(members)) {
         if (member.state === "killed") continue;
         if (member.name === author) continue;
-        if (!seen.has(member.name)) {
-          seen.add(member.name);
-          resolved.push(member.name);
+        pushUnique(member.name);
+      }
+      continue;
+    }
+
+    if (token.startsWith("#")) {
+      const channelName = token.slice(1);
+      if (!channelName || channelName === "main") continue;
+      const channelInfo = channels?.[channelName];
+      if (!channelInfo || channelInfo.archived) continue;
+      for (const member of Object.values(members)) {
+        if (member.state === "killed") continue;
+        if (member.name === author) continue;
+        if (member.name === "coordinator" || member.channels.includes(channelName)) {
+          pushUnique(member.name);
         }
       }
       continue;
     }
+
     const target = members[token];
-    if (!target) continue;
-    if (target.state === "killed") continue;
-    if (target.name === author) continue;
-    if (!seen.has(target.name)) {
-      seen.add(target.name);
-      resolved.push(target.name);
+    if (target) {
+      if (target.state === "killed") continue;
+      if (target.name === author) continue;
+      pushUnique(target.name);
+      continue;
+    }
+
+    for (const member of Object.values(members)) {
+      if (member.state === "killed") continue;
+      if (member.name === author) continue;
+      if (isGroupMemberMatch(member.name, token)) {
+        pushUnique(member.name);
+      }
     }
   }
 

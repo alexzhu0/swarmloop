@@ -1,9 +1,23 @@
 import http from "node:http";
-import type { StoreState, SwarmState, WorkspaceMode } from "../kernel/types.ts";
+import type { BoardPost, StoreState, SwarmState, WorkspaceMode } from "../kernel/types.ts";
 
 export interface SwarmClientOptions {
   apiUrl: string;
   token?: string;
+}
+
+export interface WaitBoardOptions {
+  since: number;
+  member?: string;
+  mentionsOnly?: boolean;
+  timeoutMs?: number;
+}
+
+export interface WaitBoardResponse {
+  ok: boolean;
+  timedOut: boolean;
+  posts: BoardPost[];
+  latestSeq: number;
 }
 
 export interface ActionResponse {
@@ -102,6 +116,24 @@ export class SwarmHttpClient {
     return this.request("GET", `/v1/swarms/${encodeURIComponent(swarmId)}/why${query}`);
   }
 
+  waitForBoard(swarmId: string, options: WaitBoardOptions): Promise<WaitBoardResponse> {
+    const params = new URLSearchParams();
+    params.set("since", String(options.since));
+    if (options.member) {
+      params.set("member", options.member);
+    }
+    if (options.mentionsOnly !== undefined) {
+      params.set("mentionsOnly", String(options.mentionsOnly));
+    }
+    if (options.timeoutMs !== undefined) {
+      params.set("timeoutMs", String(options.timeoutMs));
+    }
+    return this.request(
+      "GET",
+      `/v1/swarms/${encodeURIComponent(swarmId)}/wait?${params.toString()}`,
+    );
+  }
+
   getWorkspaceDiff(
     swarmId: string,
     memberName: string,
@@ -142,6 +174,7 @@ export class SwarmHttpClient {
           brief: string;
           workspace?: WorkspaceMode;
           fork?: string;
+          channels?: string[];
           n?: number;
           tasks?: string[];
         }
@@ -149,6 +182,7 @@ export class SwarmHttpClient {
           action: "post";
           actor?: string;
           body: string;
+          channel?: string;
           mentions?: string[];
         }
       | {
@@ -171,6 +205,14 @@ export class SwarmHttpClient {
           action: "title";
           actor?: string;
           title: string;
+        }
+      | {
+          action: "channel";
+          actor?: string;
+          op: "create" | "subscribe" | "unsubscribe" | "archive" | "list";
+          channel?: string;
+          topic?: string;
+          member?: string;
         }
       | {
           action: "ask";

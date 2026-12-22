@@ -7,9 +7,10 @@ import { describe, it } from "node:test";
 import { buildClaudeInvocation, parseClaudeJsonOutput } from "../adapters/agents/claude.ts";
 import { buildCodexInvocation, parseCodexJsonlOutput } from "../adapters/agents/codex.ts";
 import { buildCommandInvocation } from "../adapters/agents/command.ts";
-import { buildOpenClawInvocation } from "../adapters/agents/openclaw.ts";
+import { buildDshInvocation, parseDshJsonlOutput } from "../adapters/agents/dsh.ts";
+import { buildOpenClawInvocation, parseOpenClawJsonOutput } from "../adapters/agents/openclaw.ts";
 import { buildPiInvocation, preparePiSessionFile } from "../adapters/agents/pi.ts";
-import { DEFAULT_PROFILES } from "../adapters/agents/registry.ts";
+import { DEFAULT_PROFILES, ProfileRegistry } from "../adapters/agents/registry.ts";
 import type { AgentTurnInput } from "../adapters/agents/types.ts";
 import { handleMcpMessage, startMcpStdioServer } from "../cli/mcp.ts";
 import swarmloopPiExtension, { type PiToolDefinition } from "../integrations/pi/swarmloop-extension.ts";
@@ -56,7 +57,7 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       input.model = "anthropic/claude-sonnet-4-5";
 
       const inv = buildPiInvocation(input);
-      assert.equal(inv.program, "pi");
+      assert.ok(inv.program === "pi" || inv.program.endsWith(path.join(".tools", "node_modules", ".bin", "pi")));
       assert.ok(inv.args.includes("--print"));
       assert.ok(inv.args.includes("--session"));
       assert.ok(inv.args.includes("-e"));
@@ -71,23 +72,259 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
     }
   });
 
-  it("builds OpenClaw session-resumable and ephemeral exec invocations", () => {
+  it("supports Pi --provider, extraArgs, and .tools binary fallback resolution", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-pi-opts-"));
+    try {
+      const fakeBinDir = path.join(tmpDir, "bin");
+      const fakeToolsBin = path.join(tmpDir, "tools", "pi");
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      fs.mkdirSync(path.dirname(fakeToolsBin), { recursive: true });
+      fs.writeFileSync(fakeToolsBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+      const input = makeBaseTurnInput(tmpDir);
+      input.profile = {
+        ...DEFAULT_PROFILES.pi,
+        config: {
+          autoExtension: true,
+          provider: "deepseek",
+          extraArgs: ["--thinking", "low"],
+        },
+      };
+      input.model = "deepseek-chat";
+
+      // Not on PATH -> falls back to .tools binary
+      const fallbackInv = buildPiInvocation(input, {
+        pathEnv: fakeBinDir,
+        fallbackPaths: [fakeToolsBin],
+      });
+      assert.equal(fallbackInv.program, fakeToolsBin);
+      const provIdx = fallbackInv.args.indexOf("--provider");
+      assert.ok(provIdx >= 0 && fallbackInv.args[provIdx + 1] === "deepseek");
+      const modelIdx = fallbackInv.args.indexOf("--model");
+      assert.ok(modelIdx >= 0 && fallbackInv.args[modelIdx + 1] === "deepseek-chat");
+      const thinkIdx = fallbackInv.args.indexOf("--thinking");
+      assert.ok(thinkIdx >= 0 && fallbackInv.args[thinkIdx + 1] === "low");
+
+      // Present on PATH -> prefers PATH ("pi")
+      const pathPi = path.join(fakeBinDir, "pi");
+      fs.writeFileSync(pathPi, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+      const pathInv = buildPiInvocation(input, {
+        pathEnv: fakeBinDir,
+        fallbackPaths: [fakeToolsBin],
+      });
+      assert.equal(pathInv.program, "pi");
+
+      // Explicit custom program wins over PATH and .tools
+      input.profile = { ...input.profile, program: "/custom/bin/pi" };
+      const customInv = buildPiInvocation(input, {
+        pathEnv: fakeBinDir,
+        fallbackPaths: [fakeToolsBin],
+      });
+      assert.equal(customInv.program, "/custom/bin/pi");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("builds OpenClaw session-resumable (--local, --model, --json) and ephemeral exec invocations", () => {
     const base = makeBaseTurnInput("/tmp/state");
     base.profile = DEFAULT_PROFILES.openclaw;
     const sessInv = buildOpenClawInvocation(base);
     assert.equal(sessInv.program, "openclaw");
     assert.equal(sessInv.mode, "session");
-    assert.deepEqual(sessInv.args.slice(0, 4), [
+    assert.equal(sessInv.json, false);
+    assert.deepEqual(sessInv.args.slice(0, 5), [
       "agent",
+      "--local",
       "--session-id",
       "swarmloop-swm-x-coder-1",
       "--message",
     ]);
 
+    // Model + JSON + gateway override (local: false)
+    base.model = "openai/gpt-5";
+    base.profile = {
+      ...DEFAULT_PROFILES.openclaw,
+      config: { mode: "session", local: false, json: true, agentId: "ops" },
+    };
+    const gwInv = buildOpenClawInvocation(base);
+    assert.equal(gwInv.json, true);
+    assert.equal(gwInv.args.includes("--local"), false);
+    assert.deepEqual(gwInv.args.slice(0, 6), ["agent", "--agent", "ops", "--model", "openai/gpt-5", "--json"]);
+
+    // JSON text extractor + raw fallback
+    assert.equal(
+      parseOpenClawJsonOutput(JSON.stringify({ payloads: [{ text: "Line 1" }, { text: "Line 2" }] })),
+      "Line 1\nLine 2",
+    );
+    assert.equal(
+      parseOpenClawJsonOutput(JSON.stringify({ result: { payloads: [{ text: "Nested reply" }] } })),
+      "Nested reply",
+    );
+    assert.equal(parseOpenClawJsonOutput("plain non-json stdout"), "plain non-json stdout");
+
     base.profile = DEFAULT_PROFILES["openclaw-exec"];
+    base.model = "anthropic/claude-sonnet-4-5";
     const execInv = buildOpenClawInvocation(base);
     assert.equal(execInv.mode, "exec");
-    assert.deepEqual(execInv.args.slice(0, 4), ["agent", "exec", "--timeout", "600"]);
+    assert.deepEqual(execInv.args.slice(0, 6), [
+      "agent",
+      "exec",
+      "--timeout",
+      "600",
+      "--model",
+      "anthropic/claude-sonnet-4-5",
+    ]);
+  });
+
+  it("builds dsh invocations, resolves .tools fallback, and parses dsh JSONL streams", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-dsh-"));
+    try {
+      const registry = new ProfileRegistry();
+      assert.equal(registry.resolve("dsh").adapter.driver, "dsh");
+      assert.equal(registry.resolve("dsh-readonly").adapter.driver, "dsh");
+      assert.equal(registry.resolve("dsh-headless").adapter.driver, "dsh");
+
+      const fakeToolsDsh = path.join(tmpDir, "tools", "dsh");
+      fs.mkdirSync(path.dirname(fakeToolsDsh), { recursive: true });
+      fs.writeFileSync(fakeToolsDsh, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+      const base = makeBaseTurnInput(tmpDir);
+      base.profile = DEFAULT_PROFILES.dsh;
+      base.model = "deepseek-chat"; // dsh@0.3.0-rc.4 headless has no --model flag
+      const editInv = buildDshInvocation(base, {
+        pathEnv: "",
+        fallbackPaths: [fakeToolsDsh],
+      });
+      assert.equal(editInv.program, fakeToolsDsh);
+      assert.equal(editInv.permissionMode, "workspace-write");
+      assert.deepEqual(editInv.args, [
+        "headless",
+        "--json",
+        "--permission-mode",
+        "workspace-write",
+        "--approval-policy",
+        "never",
+        "Implement feature",
+      ]);
+      assert.equal(editInv.args.includes("--model"), false);
+
+      // Read-only profile + resume session
+      base.profile = DEFAULT_PROFILES["dsh-readonly"];
+      base.sessionRef = { profile: "dsh-readonly", sessionId: "session-abc-123" };
+      const roInv = buildDshInvocation(base, {
+        pathEnv: "",
+        fallbackPaths: [fakeToolsDsh],
+      });
+      assert.equal(roInv.permissionMode, "read-only");
+      assert.deepEqual(roInv.args, [
+        "headless",
+        "--json",
+        "--permission-mode",
+        "read-only",
+        "--approval-policy",
+        "never",
+        "--session-id",
+        "session-abc-123",
+        "Implement feature",
+      ]);
+
+      // Full access + custom program
+      base.profile = {
+        ...DEFAULT_PROFILES.dsh,
+        program: "/opt/bin/dsh",
+        config: { access: "full", addDirs: ["/tmp/shared-git"] },
+      };
+      base.sessionRef = null;
+      const fullInv = buildDshInvocation(base);
+      assert.equal(fullInv.program, "/opt/bin/dsh");
+      assert.equal(fullInv.permissionMode, "danger-full-access");
+      assert.ok(fullInv.args.includes("danger-full-access"));
+      assert.ok(fullInv.args.includes("--add-dir"));
+      assert.ok(fullInv.args.includes("/tmp/shared-git"));
+
+      // Parse happy-path JSONL with multiple step_end usage lines
+      const okOut = parseDshJsonlOutput(
+        [
+          JSON.stringify({ type: "session", sessionId: "session-777", cwd: tmpDir }),
+          JSON.stringify({
+            type: "status",
+            phase: "step_end",
+            turn: 1,
+            step: 1,
+            usage: { inputTokens: 100, cacheReadTokens: 40, cacheWriteTokens: 10, outputTokens: 25 },
+          }),
+          JSON.stringify({
+            type: "status",
+            phase: "step_end",
+            turn: 1,
+            step: 2,
+            usage: { inputTokens: 50, outputTokens: 15 },
+          }),
+          JSON.stringify({
+            type: "final",
+            sessionId: "session-777",
+            reason: { kind: "completed" },
+            text: "All tests pass @coordinator",
+          }),
+        ].join("\n"),
+        0,
+        "",
+        "dsh",
+      );
+      assert.equal(okOut.error, undefined);
+      assert.equal(okOut.text, "All tests pass @coordinator");
+      assert.deepEqual(okOut.sessionRef, { profile: "dsh", sessionId: "session-777" });
+      assert.deepEqual(okOut.usage, { inputTokens: 200, outputTokens: 40 });
+
+      // Parse final with error reason
+      const errReasonOut = parseDshJsonlOutput(
+        [
+          JSON.stringify({ type: "session", sessionId: "session-err" }),
+          JSON.stringify({
+            type: "final",
+            sessionId: "session-err",
+            reason: { kind: "error", error: { code: "API_ERROR", message: "Upstream 503" } },
+            text: "",
+          }),
+        ].join("\n"),
+        1,
+        "dsh: API_ERROR: Upstream 503",
+        "dsh",
+      );
+      assert.match(errReasonOut.error ?? "", /API_ERROR: Upstream 503/);
+
+      // Parse final with aborted / blocked / max-tokens reasons
+      for (const kind of ["aborted", "blocked", "max-tokens"]) {
+        const res = parseDshJsonlOutput(
+          JSON.stringify({ type: "final", sessionId: "session-k", reason: { kind }, text: "partial" }),
+          1,
+          "",
+          "dsh",
+        );
+        assert.match(res.error ?? "", new RegExp(kind));
+      }
+
+      // Parse completed with empty text -> error
+      const emptyFinal = parseDshJsonlOutput(
+        JSON.stringify({ type: "final", sessionId: "session-e", reason: { kind: "completed" }, text: "   " }),
+        0,
+        "",
+        "dsh",
+      );
+      assert.match(emptyFinal.error ?? "", /empty final text/i);
+
+      // Parse direct runner error event without final
+      const directErr = parseDshJsonlOutput(
+        JSON.stringify({ type: "error", message: "session \"bad\" does not exist" }),
+        1,
+        "",
+        "dsh",
+      );
+      assert.match(directErr.error ?? "", /session "bad" does not exist/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("builds Claude, Codex, and Command invocations and parses structured JSON outputs", () => {
@@ -128,10 +365,10 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
     assert.equal(cxOut.sessionRef?.sessionId, "thr-42");
     assert.equal(cxOut.usage?.outputTokens, 80);
 
-    base.profile = DEFAULT_PROFILES["dsh-headless"];
+    base.profile = DEFAULT_PROFILES.hermes;
     const cmdInv = buildCommandInvocation(base);
-    assert.equal(cmdInv.program, "dsh");
-    assert.deepEqual(cmdInv.args, ["--profile", "headless", "Implement feature"]);
+    assert.equal(cmdInv.program, "hermes");
+    assert.deepEqual(cmdInv.args, ["chat", "-Q", "-q", "Implement feature"]);
   });
 
   it("parses trailing ```swarmloop``` receipts, isolates untrusted data files, and builds Portable Handoff Packets", () => {
@@ -272,7 +509,7 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       const tools = (listResp?.result as { tools: Array<{ name: string }> }).tools;
       assert.deepEqual(
         tools.map((t) => t.name),
-        ["swarm", "swarm_board"],
+        ["swarm", "swarm_board", "swarm_wait"],
       );
 
       // 2. Test MCP stdio framing over PassThrough stream (JSONL)
@@ -316,7 +553,7 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
         });
         assert.deepEqual(
           registered.map((t) => t.name),
-          ["swarm", "swarm_board"],
+          ["swarm", "swarm_board", "swarm_wait"],
         );
         const statusTool = registered.find((t) => t.name === "swarm")!;
         const res = await statusTool.execute("call-1", { action: "status" });

@@ -1,9 +1,14 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SessionRef, TokenUsage } from "../../kernel/types.ts";
+
+const AGENTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export interface RuntimeProfile {
   id: string;
-  driver: "pi" | "openclaw" | "claude" | "codex" | "acp" | "command" | "script";
+  driver: "pi" | "openclaw" | "claude" | "codex" | "dsh" | "acp" | "command" | "script";
   description: string;
   program?: string;
   model?: string;
@@ -152,4 +157,51 @@ export function tailText(text: string, maxChars = 400): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
   return trimmed.slice(trimmed.length - maxChars);
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isBinaryOnPath(binaryName: string, pathEnv = process.env.PATH ?? ""): boolean {
+  if (!pathEnv) return false;
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    if (isExecutableFile(path.join(dir, binaryName))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveToolProgram(
+  defaultBinary: string,
+  configuredProgram?: string,
+  options?: { pathEnv?: string; fallbackPaths?: string[] },
+): string {
+  const trimmed = configuredProgram?.trim();
+  if (trimmed && trimmed !== defaultBinary) {
+    return trimmed;
+  }
+  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+  if (isBinaryOnPath(defaultBinary, pathEnv)) {
+    return defaultBinary;
+  }
+  const fallbacks = options?.fallbackPaths ?? [
+    path.resolve(AGENTS_DIR, "../../../.tools/node_modules/.bin", defaultBinary),
+    path.resolve(AGENTS_DIR, "../../.tools/node_modules/.bin", defaultBinary),
+  ];
+  for (const candidate of fallbacks) {
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return defaultBinary;
 }

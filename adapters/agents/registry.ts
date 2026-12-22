@@ -4,6 +4,7 @@ import { acpAdapter } from "./acp.ts";
 import { claudeAdapter } from "./claude.ts";
 import { codexAdapter } from "./codex.ts";
 import { commandAdapter } from "./command.ts";
+import { dshAdapter } from "./dsh.ts";
 import { openClawAdapter } from "./openclaw.ts";
 import { piAdapter } from "./pi.ts";
 import { scriptAdapter } from "./script.ts";
@@ -14,6 +15,7 @@ const ADAPTER_BY_DRIVER: Record<RuntimeProfile["driver"], AgentAdapter> = {
   openclaw: openClawAdapter,
   claude: claudeAdapter,
   codex: codexAdapter,
+  dsh: dshAdapter,
   acp: acpAdapter,
   command: commandAdapter,
   script: scriptAdapter,
@@ -30,7 +32,7 @@ export const DEFAULT_PROFILES: Record<string, RuntimeProfile> = {
   openclaw: {
     id: "openclaw",
     driver: "openclaw",
-    description: "OpenClaw Gateway Agent (resumable --session-id mode)",
+    description: "OpenClaw Agent (resumable --local --session-id mode)",
     program: "openclaw",
     config: { mode: "session" },
   },
@@ -71,11 +73,26 @@ export const DEFAULT_PROFILES: Record<string, RuntimeProfile> = {
     description: "Antigravity CLI via Agent Client Protocol (agy acp)",
     command: ["agy", "acp"],
   },
+  dsh: {
+    id: "dsh",
+    driver: "dsh",
+    description: "DeepSeek Harness (dsh headless --json --permission-mode workspace-write)",
+    program: "dsh",
+    config: { access: "edit" },
+  },
+  "dsh-readonly": {
+    id: "dsh-readonly",
+    driver: "dsh",
+    description: "DeepSeek Harness Read-Only (dsh headless --json --permission-mode read-only)",
+    program: "dsh",
+    config: { access: "read" },
+  },
   "dsh-headless": {
     id: "dsh-headless",
-    driver: "command",
-    description: "DeepSeek Harness headless CLI",
-    command: ["dsh", "--profile", "headless", "{prompt}"],
+    driver: "dsh",
+    description: "DeepSeek Harness headless CLI (dsh headless --json)",
+    program: "dsh",
+    config: { access: "edit" },
   },
   hermes: {
     id: "hermes",

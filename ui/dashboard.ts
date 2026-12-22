@@ -101,6 +101,31 @@ export function renderDashboardHtml(): string {
     .pill.stopped { color: var(--muted); }
     .pill.killed { color: var(--red); border-color: var(--red); opacity: 0.7; }
     .pill.profile { color: var(--purple); border-color: rgba(181, 140, 255, 0.45); }
+    .pill.channel { color: #38bdf8; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.08); }
+    .pill.channel.main { color: var(--muted); border-color: var(--border); background: transparent; }
+    .pill.channel.archived { opacity: 0.6; text-decoration: line-through; }
+    .channel-bar {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      background: rgba(19, 27, 44, 0.65);
+    }
+    .channel-chip {
+      padding: 3px 9px;
+      font-size: 11px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .channel-chip.active {
+      color: #071120;
+      background: #38bdf8;
+      border-color: #38bdf8;
+    }
     .meta { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }
     .post-body { margin-top: 6px; white-space: pre-wrap; font-size: 13px; line-height: 1.5; }
     .mention { color: var(--accent); font-weight: 700; }
@@ -174,9 +199,11 @@ export function renderDashboardHtml(): string {
         <span id="boardHeader">Shared Blackboard</span>
         <span id="boardCount">0 posts</span>
       </div>
+      <div class="channel-bar" id="channelFilterBar"></div>
       <div class="scroll" id="boardList"></div>
       <div class="composer">
-        <input id="postInput" placeholder="Post as human (e.g. @coordinator check status)..." />
+        <select id="postChannel"></select>
+        <input id="postInput" placeholder="Post as human (e.g. @coordinator or @#channel check status)..." />
         <button class="primary" id="sendPostBtn">Send</button>
       </div>
     </section>
@@ -198,6 +225,7 @@ export function renderDashboardHtml(): string {
     let state = { swarms: {} };
     let profiles = [];
     let selectedSwarmId = null;
+    let selectedChannel = "all";
 
     const $ = (id) => document.getElementById(id);
 
@@ -209,7 +237,7 @@ export function renderDashboardHtml(): string {
     }
 
     function highlightMentions(text) {
-      return esc(text).replace(/@([a-z0-9][a-z0-9_-]{0,23})/g, '<span class="mention">@$1</span>');
+      return esc(text).replace(/@(#?[a-z0-9][a-z0-9_-]{0,23})/g, '<span class="mention">@$1</span>');
     }
 
     async function api(method, path, body) {
@@ -245,10 +273,28 @@ export function renderDashboardHtml(): string {
       if (!swarm) {
         $("swarmStatusPill").textContent = "idle";
         $("rosterList").innerHTML = '<div class="meta">Click "+ New Swarm" or run <code>swarmloop init</code>.</div>';
+        $("channelFilterBar").innerHTML = "";
+        $("postChannel").innerHTML = '<option value="main">#main</option>';
         $("boardList").innerHTML = "";
         $("cardsList").innerHTML = "";
         return;
       }
+
+      const channels = Object.values(swarm.channels || { main: { name: "main", topic: "", archived: false } });
+      if (selectedChannel !== "all" && !channels.some((c) => c.name === selectedChannel)) {
+        selectedChannel = "all";
+      }
+      $("channelFilterBar").innerHTML =
+        '<button class="channel-chip ' + (selectedChannel === "all" ? "active" : "") + '" onclick="setChannelFilter(\\'all\\')">all</button>' +
+        channels.map((ch) =>
+          '<button class="channel-chip ' + (selectedChannel === ch.name ? "active" : "") + '" title="' + esc(ch.topic || ch.name) + '" onclick="setChannelFilter(\\'' + esc(ch.name) + '\\')">#' + esc(ch.name) + (ch.archived ? " (archived)" : "") + "</button>"
+        ).join("");
+
+      const activeChannels = channels.filter((ch) => !ch.archived);
+      const prevPostCh = $("postChannel").value || "main";
+      $("postChannel").innerHTML = activeChannels.map((ch) =>
+        '<option value="' + esc(ch.name) + '"' + (ch.name === prevPostCh ? " selected" : "") + ">#" + esc(ch.name) + "</option>"
+      ).join("");
 
       $("swarmStatusPill").textContent = swarm.status;
       $("boardHeader").textContent = swarm.title + " — " + swarm.goal;
@@ -268,20 +314,27 @@ export function renderDashboardHtml(): string {
         const switchBtn = m.state === "waiting" || m.state === "stopped"
           ? '<button onclick="openSwitchModal(\\'' + esc(m.name) + '\\')">Switch Profile</button>'
           : "";
+        const chBadges = (m.channels || []).filter((c) => c !== "main").map((c) => '<span class="pill channel">#' + esc(c) + "</span>").join(" ");
         return '<div class="card">' +
           '<div class="row"><strong>@' + esc(m.name) + '</strong><span class="pill ' + esc(m.state) + '">' + esc(m.state) + '</span></div>' +
           '<div class="meta"><span class="pill profile">' + esc(m.profile) + (m.model ? "/" + esc(m.model) : "") + '</span> ' +
-          esc(m.workspaceMode) + branchLine + '</div>' +
+          esc(m.workspaceMode) + branchLine + (chBadges ? " " + chBadges : "") + '</div>' +
           '<div class="meta">turns: ' + m.turnCount + ' · cursor: #' + m.boardCursor + '</div>' +
           '<div class="mini-actions">' + switchBtn + diffBtn + killBtns + '</div>' +
           '</div>';
       }).join("");
 
-      $("boardList").innerHTML = swarm.board.map((p) => {
+      const filteredBoard = selectedChannel === "all"
+        ? swarm.board
+        : swarm.board.filter((p) => (p.channel || "main") === selectedChannel);
+
+      $("boardList").innerHTML = filteredBoard.map((p) => {
+        const ch = p.channel || "main";
+        const chBadge = ' <span class="pill channel ' + (ch === "main" ? "main" : "") + '">#' + esc(ch) + "</span>";
         const badge = p.trustTier === "external_data" ? ' <span class="pill blocked_on_human">UNTRUSTED DATA</span>' : "";
         const attach = (p.attachments || []).map((a) => '<div class="meta">📎 ' + esc(a.label) + ": " + esc(a.filePath) + "</div>").join("");
         return '<div class="card">' +
-          '<div class="row"><strong>#' + p.seq + " " + esc(p.author) + '</strong>' + badge +
+          '<div class="row"><span><strong>#' + p.seq + " " + esc(p.author) + "</strong>" + chBadge + badge + '</span>' +
           '<span class="meta">' + esc(p.kind) + ' · hop=' + p.causalHop + '</span></div>' +
           '<div class="post-body">' + highlightMentions(p.body) + '</div>' + attach +
           '</div>';
@@ -365,14 +418,20 @@ export function renderDashboardHtml(): string {
       } catch (err) { alert(err.message); }
     };
 
-    $("swarmSelect").addEventListener("change", (e) => { selectedSwarmId = e.target.value; render(); });
+    window.setChannelFilter = (ch) => {
+      selectedChannel = ch;
+      render();
+    };
+
+    $("swarmSelect").addEventListener("change", (e) => { selectedSwarmId = e.target.value; selectedChannel = "all"; render(); });
 
     $("sendPostBtn").addEventListener("click", async () => {
       const body = $("postInput").value.trim();
+      const channel = $("postChannel").value || "main";
       if (!body || !selectedSwarmId) return;
       try {
         await api("POST", "/v1/swarms/" + encodeURIComponent(selectedSwarmId) + "/actions", {
-          action: "post", actor: "human", body
+          action: "post", actor: "human", body, channel
         });
         $("postInput").value = "";
       } catch (err) { alert(err.message); }
