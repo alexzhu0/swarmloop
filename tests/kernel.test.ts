@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { executeSwarmToolCall, MCP_TOOLS } from "../cli/mcp.ts";
 import { decide } from "../kernel/decide.ts";
-import { evolve, replayLedger } from "../kernel/evolve.ts";
+import { replayLedger } from "../kernel/evolve.ts";
 import { startKernelHttpServer } from "../kernel/http.ts";
 import { extractRawMentions, isValidMemberName, resolveMentions } from "../kernel/mentions.ts";
 import { explainWhy, getMemberUnreadPosts, listReadyMembers } from "../kernel/query.ts";

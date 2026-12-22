@@ -28,6 +28,7 @@ import { provisionWorkspace } from "../workspace/git-worktree.ts";
 import {
   buildLinuxBwrapArgs,
   buildMacosSeatbeltProfile,
+  resolveGitWorktreeWritePaths,
   SandboxUnavailableError,
   wrapCommandWithSandbox,
 } from "../workspace/sandbox.ts";
@@ -1493,6 +1494,165 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
           resolve();
         });
       });
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("binds .git/reftable in macOS Seatbelt and Linux bwrap only when present and supports sandboxed share commits on reftable repos", async () => {
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-sb-reftable-")));
+    const filesRepoDir = path.join(tmpRoot, "files-repo");
+    const reftableRepoDir = path.join(tmpRoot, "reftable-repo");
+    const stateDir = path.join(tmpRoot, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    try {
+      // 1. Standard files-backend repo: .git/reftable must NOT be added
+      initGitRepo(filesRepoDir);
+      const filesWt = provisionWorkspace({
+        stateDir,
+        rootWorkspace: filesRepoDir,
+        swarmId: "s-rt-files",
+        memberName: "coder-1",
+        mode: "share",
+      });
+      const filesGitPaths = resolveGitWorktreeWritePaths(
+        filesWt.workspacePath,
+        filesRepoDir,
+        filesWt.branchName,
+      );
+      assert.equal(
+        filesGitPaths.allowSubpaths.some((p) => p.endsWith(path.join(".git", "reftable"))),
+        false,
+        "standard files repo should not include .git/reftable in allowSubpaths",
+      );
+      const filesBwrap = buildLinuxBwrapArgs(
+        {
+          mode: "strict",
+          workspaceMode: "share",
+          rootWorkspace: filesRepoDir,
+          workspacePath: filesWt.workspacePath,
+          branchName: filesWt.branchName,
+          stateDir,
+          platform: "linux",
+        },
+        "/usr/bin/git",
+        ["commit"],
+      );
+      assert.equal(
+        filesBwrap.some((a) => a.endsWith(path.join(".git", "reftable"))),
+        false,
+        "standard files repo should not bind .git/reftable in bwrap",
+      );
+
+      // 2. Reftable repo (real git --ref-format=reftable if supported, otherwise simulated .git/reftable dir)
+      fs.mkdirSync(reftableRepoDir, { recursive: true });
+      let realReftableSupported = false;
+      try {
+        git(reftableRepoDir, ["init", "--ref-format=reftable", "-b", "main"]);
+        realReftableSupported = true;
+      } catch {
+        git(reftableRepoDir, ["init", "-b", "main"]);
+      }
+      git(reftableRepoDir, ["config", "user.name", "Swarmloop Test"]);
+      git(reftableRepoDir, ["config", "user.email", "test@swarmloop.dev"]);
+      git(reftableRepoDir, ["config", "commit.gpgsign", "false"]);
+      fs.writeFileSync(path.join(reftableRepoDir, "README.md"), "# Reftable Repo\n", "utf8");
+      git(reftableRepoDir, ["add", "README.md"]);
+      git(reftableRepoDir, ["commit", "-m", "init reftable"]);
+
+      const reftableDir = path.join(reftableRepoDir, ".git", "reftable");
+      if (!realReftableSupported) {
+        fs.mkdirSync(reftableDir, { recursive: true });
+      }
+      assert.equal(fs.existsSync(reftableDir), true);
+
+      const rtWt = provisionWorkspace({
+        stateDir,
+        rootWorkspace: reftableRepoDir,
+        swarmId: "s-rt",
+        memberName: "coder-1",
+        mode: "share",
+      });
+
+      const rtPaths = resolveGitWorktreeWritePaths(
+        rtWt.workspacePath,
+        reftableRepoDir,
+        rtWt.branchName,
+      );
+      assert.ok(
+        rtPaths.allowSubpaths.includes(reftableDir),
+        `expected allowSubpaths to include ${reftableDir}`,
+      );
+
+      const rtSeatbelt = buildMacosSeatbeltProfile({
+        mode: "strict",
+        workspaceMode: "share",
+        rootWorkspace: reftableRepoDir,
+        workspacePath: rtWt.workspacePath,
+        branchName: rtWt.branchName,
+        stateDir,
+        platform: "darwin",
+      });
+      assert.ok(
+        rtSeatbelt.includes(`(allow file-write* (subpath "${reftableDir}"))`),
+        "macOS Seatbelt profile should allow .git/reftable when present",
+      );
+
+      const rtBwrap = buildLinuxBwrapArgs(
+        {
+          mode: "strict",
+          workspaceMode: "share",
+          rootWorkspace: reftableRepoDir,
+          workspacePath: rtWt.workspacePath,
+          branchName: rtWt.branchName,
+          stateDir,
+          platform: "linux",
+        },
+        "/usr/bin/git",
+        ["commit"],
+      );
+      const bindIdx = rtBwrap.indexOf(reftableDir);
+      assert.ok(
+        bindIdx > 0 && rtBwrap[bindIdx - 1] === "--bind" && rtBwrap[bindIdx + 1] === reftableDir,
+        "Linux bwrap args should --bind .git/reftable when present",
+      );
+
+      // 3. On macOS with real git reftable support, execute a real sandboxed git commit inside the worktree
+      if (process.platform === "darwin" && realReftableSupported) {
+        const res = await spawnProcess({
+          program: "/bin/sh",
+          args: [
+            "-c",
+            `
+              set -e
+              echo "export const rt = true;" > reftable-feature.ts
+              git add reftable-feature.ts
+              git commit -m "feat: sandboxed reftable commit"
+              if echo "escape" > "${reftableRepoDir}/escape.txt" 2>/dev/null; then
+                echo "ESCAPE_SUCCEEDED"
+                exit 9
+              fi
+              echo "ROOT_BLOCKED"
+            `,
+          ],
+          cwd: rtWt.workspacePath,
+          env: process.env,
+          sandbox: {
+            mode: "strict",
+            workspaceMode: "share",
+            rootWorkspace: reftableRepoDir,
+            workspacePath: rtWt.workspacePath,
+            branchName: rtWt.branchName,
+            stateDir,
+          },
+        });
+        assert.equal(res.code, 0, `sandboxed reftable commit failed: ${res.stderr}`);
+        assert.match(res.stdout, /ROOT_BLOCKED/);
+        assert.equal(fs.existsSync(path.join(reftableRepoDir, "escape.txt")), false);
+        const commits = git(reftableRepoDir, ["rev-list", "--oneline", `HEAD..${rtWt.branchName}`]);
+        assert.match(commits, /sandboxed reftable commit/);
+      }
+    } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { decide } from "../kernel/decide.ts";
 import { replayLedger } from "../kernel/evolve.ts";
 import { getMemberUnreadPosts, listReadyMembers } from "../kernel/query.ts";
+import { EventSourcedStore, SNAPSHOT_VERSION } from "../kernel/store.ts";
 import {
   createInitialStoreState,
   type LedgerEvent,
@@ -12,12 +17,42 @@ import {
 export interface ShadowModel {
   killedMembersBySwarm: Map<string, Set<string>>;
   parentByMemberKey: Map<string, string>;
+  archivedChannelsBySwarm: Map<string, Set<string>>;
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalizeJsonValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function normalizeStoreState(state: StoreState): StoreState {
+  return JSON.parse(JSON.stringify(state)) as StoreState;
+}
+
+export function hashStoreState(state: StoreState): string {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(canonicalizeJsonValue(state)))
+    .digest("hex");
 }
 
 export function createShadowModel(): ShadowModel {
   return {
     killedMembersBySwarm: new Map(),
     parentByMemberKey: new Map(),
+    archivedChannelsBySwarm: new Map(),
   };
 }
 
@@ -28,6 +63,24 @@ export function observeEventsForShadow(
 ): void {
   for (const ev of events) {
     if (ev.type === "MemberAdded") {
+      const killedSet = shadow.killedMembersBySwarm.get(ev.swarmId);
+      assert.equal(
+        killedSet?.has(ev.payload.member.name) ?? false,
+        false,
+        `Tombstone reuse violation: killed member '${ev.payload.member.name}' was re-added in swarm ${ev.swarmId}`,
+      );
+      assert.ok(
+        ev.payload.member.channels.includes("main"),
+        `Channel invariant violation: added member '${ev.payload.member.name}' missing 'main' channel`,
+      );
+      const archivedSet = shadow.archivedChannelsBySwarm.get(ev.swarmId);
+      for (const ch of ev.payload.member.channels) {
+        assert.equal(
+          archivedSet?.has(ch) ?? false,
+          false,
+          `Archived channel violation: member '${ev.payload.member.name}' added to archived channel '#${ch}'`,
+        );
+      }
       shadow.parentByMemberKey.set(
         `${ev.swarmId}:${ev.payload.member.name}`,
         ev.payload.member.parentName,
@@ -56,6 +109,51 @@ export function observeEventsForShadow(
         shadow.killedMembersBySwarm.set(ev.swarmId, set);
       }
       set.add(ev.payload.memberName);
+    } else if (ev.type === "BoardPosted") {
+      const post = ev.payload.post;
+      const archivedSet = shadow.archivedChannelsBySwarm.get(ev.swarmId);
+      assert.equal(
+        archivedSet?.has(post.channel) ?? false,
+        false,
+        `Archived channel violation: BoardPosted #${post.seq} targeted archived channel '#${post.channel}' in ${ev.swarmId}`,
+      );
+      const killedSet = shadow.killedMembersBySwarm.get(ev.swarmId);
+      const seenMentions = new Set<string>();
+      for (const mentioned of post.mentions) {
+        assert.notEqual(
+          mentioned,
+          post.author,
+          `Self-mention violation: post #${post.seq} by '${post.author}' mentions self`,
+        );
+        assert.equal(
+          seenMentions.has(mentioned),
+          false,
+          `Duplicate mention violation: post #${post.seq} mentions '${mentioned}' twice`,
+        );
+        seenMentions.add(mentioned);
+        assert.equal(
+          killedSet?.has(mentioned) ?? false,
+          false,
+          `Killed-mention violation: post #${post.seq} mentions already-killed member '${mentioned}' in ${ev.swarmId}`,
+        );
+      }
+    } else if (ev.type === "ChannelUpdated") {
+      const p = ev.payload;
+      let archivedSet = shadow.archivedChannelsBySwarm.get(ev.swarmId);
+      if (p.op === "archive") {
+        assert.notEqual(p.channel, "main", `Cannot archive 'main' channel in ${ev.swarmId}`);
+        if (!archivedSet) {
+          archivedSet = new Set();
+          shadow.archivedChannelsBySwarm.set(ev.swarmId, archivedSet);
+        }
+        archivedSet.add(p.channel);
+      } else if (p.op === "create" || p.op === "subscribe") {
+        assert.equal(
+          archivedSet?.has(p.channel) ?? false,
+          false,
+          `Archived channel violation: op '${p.op}' succeeded on archived channel '#${p.channel}' in ${ev.swarmId}`,
+        );
+      }
     } else if (ev.type === "TurnClaimed") {
       const swarmBefore = stateBefore.swarms[ev.swarmId];
       const memberBefore = swarmBefore?.members[ev.payload.turn.memberName];
@@ -130,6 +228,62 @@ export function assertAllInvariants(
           swarm.members[killedName]?.state,
           "killed",
           `[${stepLabel}] Killed member '${killedName}' was resurrected in ${swarmId}`,
+        );
+      }
+    }
+
+    // 3b. Channel integrity & scoped #channel isolation invariant
+    assert.ok(swarm.channels.main, `[${stepLabel}] Missing 'main' channel in ${swarmId}`);
+    assert.equal(
+      swarm.channels.main.archived,
+      false,
+      `[${stepLabel}] 'main' channel was archived in ${swarmId}`,
+    );
+    const archivedSet = shadow.archivedChannelsBySwarm.get(swarmId);
+    if (archivedSet) {
+      for (const archivedCh of archivedSet) {
+        assert.equal(
+          swarm.channels[archivedCh]?.archived,
+          true,
+          `[${stepLabel}] Archived channel '#${archivedCh}' was unarchived in ${swarmId}`,
+        );
+      }
+    }
+    for (const member of Object.values(swarm.members)) {
+      assert.ok(
+        member.channels.includes("main"),
+        `[${stepLabel}] Member '${member.name}' is missing 'main' channel in ${swarmId}`,
+      );
+      assert.equal(
+        new Set(member.channels).size,
+        member.channels.length,
+        `[${stepLabel}] Member '${member.name}' has duplicate channel subscriptions in ${swarmId}`,
+      );
+      for (const ch of member.channels) {
+        assert.ok(
+          swarm.channels[ch],
+          `[${stepLabel}] Member '${member.name}' subscribed to nonexistent channel '#${ch}' in ${swarmId}`,
+        );
+      }
+      if (member.state !== "killed") {
+        const unread = getMemberUnreadPosts(swarm, member.name);
+        const expectedSeqs: number[] = [];
+        for (let i = member.boardCursor; i < swarm.board.length; i++) {
+          const post = swarm.board[i];
+          const ch = post.channel || "main";
+          const shouldSee =
+            member.role === "coordinator" ||
+            ch === "main" ||
+            member.channels.includes(ch) ||
+            post.mentions.includes(member.name);
+          if (shouldSee) {
+            expectedSeqs.push(post.seq);
+          }
+        }
+        assert.deepEqual(
+          unread.map((p) => p.seq),
+          expectedSeqs,
+          `[${stepLabel}] Channel isolation mismatch for '${member.name}' in ${swarmId}`,
         );
       }
     }
@@ -305,4 +459,406 @@ export function assertCrashReplayEquivalence(
     JSON.parse(JSON.stringify(liveState)),
     `[${stepLabel}] JSONL crash-replay divergence after ${events.length} events`,
   );
+}
+
+export type SnapshotCorruptionKind =
+  | "truncated_json"
+  | "bad_version"
+  | "seq_ahead"
+  | "malformed_swarm";
+
+export interface DiskSnapshotCheckOptions {
+  liveState: StoreState;
+  events: readonly LedgerEvent[];
+  stepLabel: string;
+  snapshotCutIndex: number;
+  corruptKind?: SnapshotCorruptionKind;
+  nowMs: number;
+}
+
+export interface DiskSnapshotCheckResult {
+  snapshotSeq: number;
+  tailEventsReplayed: number;
+  corruptedFallbackVerified: boolean;
+  midLeaseRecoveryVerified: boolean;
+  stateHash: string;
+}
+
+export function assertDiskSnapshotReplayEquivalence(
+  options: DiskSnapshotCheckOptions,
+): DiskSnapshotCheckResult {
+  const { liveState, events, stepLabel, snapshotCutIndex, corruptKind, nowMs } = options;
+  const normalizedLive = normalizeStoreState(liveState);
+  const liveHash = hashStoreState(normalizedLive);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-sim-snap-"));
+  const fullDir = path.join(tmpRoot, "full");
+  const snapDir = path.join(tmpRoot, "snap");
+  fs.mkdirSync(fullDir, { recursive: true });
+  fs.mkdirSync(snapDir, { recursive: true });
+
+  try {
+    // 1. Baseline full ledger.jsonl replay through real EventSourcedStore (no snapshot.json)
+    const fullJsonl = events.length > 0 ? events.map((e) => JSON.stringify(e)).join("\n") + "\n" : "";
+    if (fullJsonl) {
+      fs.writeFileSync(path.join(fullDir, "ledger.jsonl"), fullJsonl, "utf8");
+    }
+    const fullStore = new EventSourcedStore(fullDir, { snapshotIntervalEvents: 0 });
+    const fullStats = fullStore.getLoadStats();
+    assert.equal(
+      fullStats.loadedFromSnapshot,
+      false,
+      `[${stepLabel}] Expected full replay without snapshot.json`,
+    );
+    assert.equal(
+      fullStats.replayedLedgerEvents,
+      events.length,
+      `[${stepLabel}] Full replay event count mismatch`,
+    );
+    const fullNormalized = normalizeStoreState(fullStore.getState());
+    const fullHash = hashStoreState(fullNormalized);
+    assert.equal(
+      fullHash,
+      liveHash,
+      `[${stepLabel}] Disk full ledger replay hash diverged from live state`,
+    );
+    assert.deepEqual(
+      fullNormalized,
+      normalizedLive,
+      `[${stepLabel}] Disk full ledger replay state diverged from live state`,
+    );
+
+    // 2. Snapshot + tail replay equivalence via EventSourcedStore.writeSnapshot()
+    const cut =
+      events.length >= 2
+        ? Math.max(1, Math.min(events.length - 1, snapshotCutIndex))
+        : events.length;
+    const prefix = events.slice(0, cut);
+    const tail = events.slice(cut);
+
+    const prefixJsonl = prefix.length > 0 ? prefix.map((e) => JSON.stringify(e)).join("\n") + "\n" : "";
+    if (prefixJsonl) {
+      fs.writeFileSync(path.join(snapDir, "ledger.jsonl"), prefixJsonl, "utf8");
+    }
+    const writerStore = new EventSourcedStore(snapDir, { snapshotIntervalEvents: 0 });
+    const writtenSnap = writerStore.writeSnapshot();
+    const expectedSnapSeq = prefix.length > 0 ? prefix[prefix.length - 1].seq : 0;
+    assert.equal(
+      writtenSnap.snapshotSeq,
+      expectedSnapSeq,
+      `[${stepLabel}] Snapshot seq mismatch`,
+    );
+
+    if (tail.length > 0) {
+      const tailJsonl = tail.map((e) => JSON.stringify(e)).join("\n") + "\n";
+      fs.appendFileSync(path.join(snapDir, "ledger.jsonl"), tailJsonl, "utf8");
+    }
+
+    const snapStore = new EventSourcedStore(snapDir, { snapshotIntervalEvents: 0 });
+    const snapStats = snapStore.getLoadStats();
+    assert.equal(
+      snapStats.loadedFromSnapshot,
+      true,
+      `[${stepLabel}] Expected EventSourcedStore to boot from snapshot.json`,
+    );
+    assert.equal(
+      snapStats.snapshotSeq,
+      expectedSnapSeq,
+      `[${stepLabel}] Loaded snapshotSeq mismatch`,
+    );
+    assert.equal(
+      snapStats.replayedLedgerEvents,
+      tail.length,
+      `[${stepLabel}] Loaded tail event count mismatch`,
+    );
+    const snapNormalized = normalizeStoreState(snapStore.getState());
+    assert.equal(
+      hashStoreState(snapNormalized),
+      fullHash,
+      `[${stepLabel}] Snapshot + tail replay hash diverged from full ledger replay`,
+    );
+    assert.deepEqual(
+      snapNormalized,
+      fullNormalized,
+      `[${stepLabel}] Snapshot + tail replay state diverged from full ledger replay`,
+    );
+    assert.equal(
+      snapStore.getEvents().length,
+      events.length,
+      `[${stepLabel}] Lazy getEvents() hydration count mismatch after snapshot boot`,
+    );
+
+    // 3. Corrupted snapshot.json fallback equivalence
+    let corruptedFallbackVerified = false;
+    if (corruptKind) {
+      const snapPath = snapStore.snapshotPath;
+      if (corruptKind === "truncated_json") {
+        fs.writeFileSync(snapPath, '{"version":1,"snapshotSeq":', "utf8");
+      } else if (corruptKind === "bad_version") {
+        fs.writeFileSync(
+          snapPath,
+          JSON.stringify({
+            version: SNAPSHOT_VERSION + 99,
+            snapshotSeq: 0,
+            state: createInitialStoreState(),
+            idempotencyKeys: [],
+          }),
+          "utf8",
+        );
+      } else if (corruptKind === "seq_ahead") {
+        fs.writeFileSync(
+          snapPath,
+          JSON.stringify({
+            version: SNAPSHOT_VERSION,
+            snapshotSeq: liveState.lastSeq + 42,
+            state: { swarms: {}, lastSeq: liveState.lastSeq + 42 },
+            idempotencyKeys: [],
+          }),
+          "utf8",
+        );
+      } else {
+        fs.writeFileSync(
+          snapPath,
+          JSON.stringify({
+            version: SNAPSHOT_VERSION,
+            snapshotSeq: expectedSnapSeq,
+            state: { swarms: { corrupted: { swarmId: "mismatch" } }, lastSeq: expectedSnapSeq },
+            idempotencyKeys: [],
+          }),
+          "utf8",
+        );
+      }
+
+      const fallbackStore = new EventSourcedStore(snapDir, { snapshotIntervalEvents: 0 });
+      const fbStats = fallbackStore.getLoadStats();
+      assert.equal(
+        fbStats.loadedFromSnapshot,
+        false,
+        `[${stepLabel}] Expected corrupted snapshot (${corruptKind}) to fall back to full replay`,
+      );
+      assert.ok(
+        fbStats.fallbackReason && fbStats.fallbackReason.length > 0,
+        `[${stepLabel}] Expected fallbackReason for corrupted snapshot (${corruptKind})`,
+      );
+      assert.equal(
+        fbStats.replayedLedgerEvents,
+        events.length,
+        `[${stepLabel}] Corrupted snapshot fallback event count mismatch`,
+      );
+      const fbNormalized = normalizeStoreState(fallbackStore.getState());
+      assert.equal(
+        hashStoreState(fbNormalized),
+        fullHash,
+        `[${stepLabel}] Corrupted snapshot fallback hash diverged from full ledger replay`,
+      );
+      assert.deepEqual(
+        fbNormalized,
+        fullNormalized,
+        `[${stepLabel}] Corrupted snapshot fallback state diverged from full ledger replay`,
+      );
+      corruptedFallbackVerified = true;
+    }
+
+    // 4. Mid-lease crash recovery on real disk EventSourcedStore + re-snapshot equivalence
+    let midLeaseRecoveryVerified = false;
+    const activeBeforeRecovery: Array<{
+      swarmId: string;
+      memberName: string;
+      turnId: string;
+      cursorStart: number;
+    }> = [];
+    for (const sw of Object.values(snapStore.getState().swarms)) {
+      for (const m of Object.values(sw.members)) {
+        if (m.state === "working" && m.activeTurnId) {
+          const turn = sw.turns[m.activeTurnId];
+          activeBeforeRecovery.push({
+            swarmId: sw.swarmId,
+            memberName: m.name,
+            turnId: m.activeTurnId,
+            cursorStart: turn.boardCursorStart,
+          });
+        }
+      }
+    }
+
+    if (activeBeforeRecovery.length > 0) {
+      const recovered = snapStore.recoverOrphanedTurns(nowMs);
+      assert.equal(
+        recovered.length,
+        activeBeforeRecovery.length,
+        `[${stepLabel}] Expected recoverOrphanedTurns to emit one TurnFailed per active member`,
+      );
+      const afterRecState = snapStore.getState();
+      for (const rec of activeBeforeRecovery) {
+        const sw = afterRecState.swarms[rec.swarmId];
+        const m = sw.members[rec.memberName];
+        assert.equal(m.state, "stopped", `[${stepLabel}] Recovered member ${m.name} should be stopped`);
+        assert.equal(m.activeTurnId, null, `[${stepLabel}] Recovered member ${m.name} should have null activeTurnId`);
+        assert.equal(
+          m.boardCursor,
+          rec.cursorStart,
+          `[${stepLabel}] Recovered member ${m.name} should rewind boardCursor to ${rec.cursorStart}`,
+        );
+        assert.equal(sw.turns[rec.turnId].status, "failed");
+        assert.equal(sw.turns[rec.turnId].error, "daemon_restart_recovery");
+      }
+
+      // Persist snapshot after recovery and verify fresh reload vs full ledger replay (snapshot removed)
+      snapStore.writeSnapshot();
+      const postRecSnapStore = new EventSourcedStore(snapDir, { snapshotIntervalEvents: 0 });
+      assert.equal(postRecSnapStore.getLoadStats().loadedFromSnapshot, true);
+      const postRecHash = hashStoreState(postRecSnapStore.getState());
+      assert.equal(postRecHash, hashStoreState(afterRecState));
+
+      fs.unlinkSync(postRecSnapStore.snapshotPath);
+      const postRecFullStore = new EventSourcedStore(snapDir, { snapshotIntervalEvents: 0 });
+      assert.equal(postRecFullStore.getLoadStats().loadedFromSnapshot, false);
+      assert.equal(
+        hashStoreState(postRecFullStore.getState()),
+        postRecHash,
+        `[${stepLabel}] Post-recovery snapshot reload hash diverged from full ledger replay`,
+      );
+      midLeaseRecoveryVerified = true;
+    }
+
+    return {
+      snapshotSeq: expectedSnapSeq,
+      tailEventsReplayed: tail.length,
+      corruptedFallbackVerified,
+      midLeaseRecoveryVerified,
+      stateHash: fullHash,
+    };
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+export function assertDiskAutoSnapshotLifecycle(params: {
+  seed: number;
+  epochIdx: number;
+  nowMs: number;
+}): void {
+  const { seed, epochIdx, nowMs } = params;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-sim-autosnap-"));
+  try {
+    const store = new EventSourcedStore(tmpDir, { snapshotIntervalEvents: 6 });
+    const swarmId = `auto-s${seed}-e${epochIdx}`;
+    let t = nowMs;
+
+    store.dispatch(
+      {
+        type: "CreateSwarm",
+        swarmId,
+        title: "Auto Snapshot Probe",
+        goal: "Verify periodic auto-snapshot compaction and idempotency across restart",
+        rootWorkspace: "/virtual/auto-snap",
+        coordinatorProfile: "prof-alpha",
+      },
+      { nowMs: t, idempotencyKey: `idem-create-${seed}-${epochIdx}` },
+    );
+    // Duplicate idempotencyKey must be ignored before and after snapshot reload
+    const dupBefore = store.dispatch(
+      {
+        type: "CreateSwarm",
+        swarmId,
+        title: "Duplicate",
+        goal: "Should not run",
+        rootWorkspace: "/virtual/auto-snap",
+        coordinatorProfile: "prof-alpha",
+      },
+      { nowMs: t + 1, idempotencyKey: `idem-create-${seed}-${epochIdx}` },
+    );
+    assert.equal(dupBefore.length, 0);
+
+    t += 20;
+    store.dispatch(
+      {
+        type: "ManageChannel",
+        swarmId,
+        actor: "coordinator",
+        op: "create",
+        channel: "backend",
+        topic: "Backend work",
+      },
+      { nowMs: t, idempotencyKey: `idem-ch-${seed}-${epochIdx}` },
+    );
+
+    t += 20;
+    store.dispatch(
+      {
+        type: "AddMembers",
+        swarmId,
+        actor: "coordinator",
+        baseName: "eng",
+        profile: "prof-beta",
+        brief: "Build services",
+        workspaceMode: "share",
+        channels: ["backend"],
+        n: 2,
+      },
+      { nowMs: t },
+    );
+
+    // Claim a mid-lease turn AFTER auto-snapshot compaction so it lives in the ledger tail
+    t += 20;
+    store.dispatch(
+      {
+        type: "PostMessage",
+        swarmId,
+        actor: "coordinator",
+        channel: "backend",
+        body: "Start work @eng @#backend",
+      },
+      { nowMs: t },
+    );
+
+    t += 20;
+    store.dispatch(
+      {
+        type: "ClaimNextTurn",
+        swarmId,
+        memberName: "eng-1",
+        turnTokenHash: `auto-tok-${seed}-${epochIdx}`,
+        leaseMs: 1_000,
+        workerId: "w-auto",
+      },
+      { nowMs: t },
+    );
+
+    assert.equal(
+      fs.existsSync(store.snapshotPath),
+      true,
+      `Expected auto-snapshot snapshot.json to exist after exceeding snapshotIntervalEvents=6`,
+    );
+
+    const liveHash = hashStoreState(store.getState());
+    const reloaded = new EventSourcedStore(tmpDir, { snapshotIntervalEvents: 6 });
+    const reloadStats = reloaded.getLoadStats();
+    assert.equal(reloadStats.loadedFromSnapshot, true);
+    assert.ok(reloadStats.snapshotSeq >= 6);
+    assert.equal(hashStoreState(reloaded.getState()), liveHash);
+
+    // Idempotency key from before snapshot must still be deduplicated after reload!
+    const dupAfter = reloaded.dispatch(
+      {
+        type: "ManageChannel",
+        swarmId,
+        actor: "coordinator",
+        op: "create",
+        channel: "backend",
+        topic: "Duplicate after reload",
+      },
+      { nowMs: t + 5, idempotencyKey: `idem-ch-${seed}-${epochIdx}` },
+    );
+    assert.equal(dupAfter.length, 0);
+
+    // Corrupt snapshot and confirm identical state hash via full ledger replay
+    fs.writeFileSync(reloaded.snapshotPath, "{corrupt", "utf8");
+    const fallback = new EventSourcedStore(tmpDir, { snapshotIntervalEvents: 6 });
+    assert.equal(fallback.getLoadStats().loadedFromSnapshot, false);
+    assert.ok(fallback.getLoadStats().fallbackReason);
+    assert.equal(hashStoreState(fallback.getState()), liveHash);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }

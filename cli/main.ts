@@ -463,7 +463,7 @@ export async function runCli(argv: string[]): Promise<void> {
       const client = makeClient(flags);
       const swarmId = getStr(flags, "swarm") ?? process.env.SWARMLOOP_SWARM_ID;
       if (!swarmId) throw new Error("Missing --swarm");
-      const summary = getStr(flags, "summary") ?? positionals.join(" ") ?? "Completed";
+      const summary = getStr(flags, "summary") ?? (positionals.join(" ").trim() || "Completed");
       const res = await client.action(swarmId, {
         action: "complete",
         actor: getStr(flags, "as"),

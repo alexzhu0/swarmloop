@@ -19,7 +19,7 @@ export interface PiExtensionAPI {
 
 /**
  * Native Pi Coding Agent Extension (`pi -e integrations/pi/swarmloop-extension.ts`).
- * Mounts `swarm` and `swarm_board` directly into Pi's in-process tool loop with zero MCP or external deps.
+ * Mounts `swarm`, `swarm_board`, and `swarm_wait` directly into Pi's in-process tool loop with zero MCP or external deps.
  */
 export default function swarmloopPiExtension(pi: PiExtensionAPI): void {
   const apiUrl = process.env.SWARMLOOP_API_URL ?? "http://127.0.0.1:7788";
@@ -27,10 +27,16 @@ export default function swarmloopPiExtension(pi: PiExtensionAPI): void {
   const defaultSwarmId = process.env.SWARMLOOP_SWARM_ID;
   const client = new SwarmHttpClient({ apiUrl, token });
 
+  const labels: Record<string, string> = {
+    swarm: "Swarm Roster & Lifecycle",
+    swarm_board: "Swarm Shared Board",
+    swarm_wait: "Swarm Reactive Wait",
+  };
+
   for (const spec of MCP_TOOLS) {
     pi.registerTool({
       name: spec.name,
-      label: spec.name === "swarm" ? "Swarm Roster & Lifecycle" : "Swarm Shared Board",
+      label: labels[spec.name] ?? spec.name,
       description: spec.description,
       parameters: spec.inputSchema as unknown as Record<string, unknown>,
       async execute(_toolCallId, params) {

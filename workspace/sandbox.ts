@@ -142,6 +142,14 @@ function escapeSeatbeltString(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export interface GitWorktreeWritePaths {
   gitDir?: string;
   gitCommonDir?: string;
@@ -224,6 +232,10 @@ export function resolveGitWorktreeWritePaths(
 
   if (gitCommonDir) {
     allowSubpaths.push(path.join(gitCommonDir, "objects"));
+    const reftableDir = path.join(gitCommonDir, "reftable");
+    if (isExistingDirectory(reftableDir)) {
+      allowSubpaths.push(reftableDir);
+    }
 
     const normalizedBranch = branchName?.replace(/^refs\/heads\//, "").trim();
     if (normalizedBranch) {
@@ -377,6 +389,10 @@ export function buildLinuxBwrapArgs(
       addExistingBind(gitPaths.gitDir);
       if (gitPaths.gitCommonDir) {
         addExistingBind(path.join(gitPaths.gitCommonDir, "objects"));
+        const reftableDir = path.join(gitPaths.gitCommonDir, "reftable");
+        if (isExistingDirectory(reftableDir)) {
+          addExistingBind(reftableDir);
+        }
         const refsHeadsDir = path.join(gitPaths.gitCommonDir, "refs", "heads");
         const logsHeadsDir = path.join(gitPaths.gitCommonDir, "logs", "refs", "heads");
         const normalizedBranch = config.branchName?.replace(/^refs\/heads\//, "").trim();

@@ -1,4 +1,5 @@
 import http from "node:http";
+import https from "node:https";
 import type {
   BoardPost,
   HandoffMode,
@@ -105,7 +106,8 @@ export class SwarmHttpClient {
         headers["content-length"] = String(Buffer.byteLength(payload));
       }
 
-      const req = http.request(
+      const transport = target.protocol === "https:" ? https : http;
+      const req = transport.request(
         {
           protocol: target.protocol,
           hostname: target.hostname,

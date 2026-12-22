@@ -573,6 +573,10 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
           registered.map((t) => t.name),
           ["swarm", "swarm_board", "swarm_wait"],
         );
+        assert.deepEqual(
+          registered.map((t) => t.label),
+          ["Swarm Roster & Lifecycle", "Swarm Shared Board", "Swarm Reactive Wait"],
+        );
         const statusTool = registered.find((t) => t.name === "swarm")!;
         const res = await statusTool.execute("call-1", { action: "status" });
         assert.equal(res.isError, false);
