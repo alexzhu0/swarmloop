@@ -4,6 +4,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type {
+  MemberArchetype,
   SessionRef,
   TokenUsage,
   TurnErrorKind,
@@ -45,6 +46,7 @@ export interface AgentTurnInput {
   turnId: string;
   memberName: string;
   role: "coordinator" | "worker";
+  archetype?: MemberArchetype;
   profile: RuntimeProfile;
   cwd: string;
   rootWorkspace?: string;
@@ -90,6 +92,7 @@ export function buildTurnEnv(input: AgentTurnInput): NodeJS.ProcessEnv {
     SWARMLOOP_TURN_ID: input.turnId,
     SWARMLOOP_CONTEXT_FILE: input.contextFile,
     SWARMLOOP_ROLE: input.role,
+    ...(input.archetype ? { SWARMLOOP_ARCHETYPE: input.archetype } : {}),
   };
 }
 
@@ -155,6 +158,9 @@ export function resolveTurnSandboxConfig(input: AgentTurnInput): SandboxLaunchCo
     }
     return undefined;
   }
+  const readOnly =
+    input.profile.config?.access === "read" ||
+    (input.archetype === "verifier" && workspaceMode === "inherit");
   return {
     mode,
     workspaceMode,
@@ -162,7 +168,7 @@ export function resolveTurnSandboxConfig(input: AgentTurnInput): SandboxLaunchCo
     workspacePath: input.cwd,
     stateDir: input.stateDir,
     branchName: input.branchName,
-    ...(input.profile.config?.access === "read" ? { readOnly: true } : {}),
+    ...(readOnly ? { readOnly: true } : {}),
   };
 }
 

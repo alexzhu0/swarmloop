@@ -3,6 +3,7 @@ import https from "node:https";
 import type {
   BoardPost,
   HandoffMode,
+  MemberArchetype,
   SessionRef,
   StoreState,
   SwarmLimits,
@@ -48,6 +49,7 @@ export interface ClaimedJob {
   swarmId: string;
   memberName: string;
   role?: "coordinator" | "worker";
+  archetype?: MemberArchetype;
   profile: string;
   model?: string;
   workspaceMode: WorkspaceMode;
@@ -314,6 +316,7 @@ export class SwarmHttpClient {
           action: "add";
           actor?: string;
           name: string;
+          archetype?: MemberArchetype;
           profile?: string;
           model?: string;
           brief: string;

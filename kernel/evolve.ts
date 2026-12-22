@@ -41,6 +41,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
           coordinator: {
             name: "coordinator",
             role: "coordinator",
+            archetype: "coordinator",
             parentName: "human",
             profile: p.coordinatorProfile,
             model: p.coordinatorModel,
@@ -85,6 +86,9 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
       const swarm = cloneSwarm(prev);
       swarm.members[event.payload.member.name] = {
         ...event.payload.member,
+        archetype:
+          event.payload.member.archetype ??
+          (event.payload.member.role === "coordinator" ? "coordinator" : undefined),
         sessionInputTokens: event.payload.member.sessionInputTokens ?? 0,
         sessionRotationCount: event.payload.member.sessionRotationCount ?? 0,
         channels: event.payload.member.channels.slice(),

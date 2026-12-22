@@ -32,6 +32,7 @@ import {
   optionalPositiveInt,
   optionalString,
   optionalStringArray,
+  parseOptionalMemberArchetype,
   parseWorkspaceMode,
   requireString,
   ValidationError,
@@ -758,6 +759,7 @@ export async function startKernelHttpServer(
                 swarmId: sw.swarmId,
                 memberName: member.name,
                 role: member.role,
+                archetype: member.archetype,
                 profile: member.profile,
                 model: member.model,
                 workspaceMode: member.workspaceMode,
@@ -1307,6 +1309,7 @@ export async function startKernelHttpServer(
           case "add": {
             const baseName = requireString(body, "name");
             const brief = requireString(body, "brief");
+            const archetype = parseOptionalMemberArchetype(body.archetype);
             const profile =
               optionalString(body, "profile") ??
               swarm.members[auth.actor]?.profile ??
@@ -1388,6 +1391,7 @@ export async function startKernelHttpServer(
                 });
                 provisioned.push({
                   name,
+                  archetype,
                   workspaceMode: ws.workspaceMode,
                   workspacePath: ws.workspacePath,
                   branchName: ws.branchName,
@@ -1403,6 +1407,7 @@ export async function startKernelHttpServer(
                   actor: auth.actor,
                   actorTurnId: auth.turnId,
                   baseName,
+                  archetype,
                   profile,
                   model,
                   brief,

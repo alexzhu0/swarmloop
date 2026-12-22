@@ -14,6 +14,13 @@ export const MemberLifecycles = {
 } as const;
 export type MemberLifecycle = (typeof MemberLifecycles)[keyof typeof MemberLifecycles];
 
+export const MemberArchetypes = {
+  Coordinator: "coordinator",
+  Author: "author",
+  Verifier: "verifier",
+} as const;
+export type MemberArchetype = (typeof MemberArchetypes)[keyof typeof MemberArchetypes];
+
 export const TrustTiers = {
   Human: "human",
   Coordinator: "coordinator",
@@ -92,6 +99,7 @@ export type ChannelOp = "create" | "subscribe" | "unsubscribe" | "archive";
 export interface MemberState {
   name: string;
   role: "coordinator" | "worker";
+  archetype?: MemberArchetype;
   parentName: string;
   profile: string;
   model?: string;
@@ -406,6 +414,7 @@ export interface CommandMeta {
 
 export interface AddMemberProvisionedSpec {
   name: string;
+  archetype?: MemberArchetype;
   workspaceMode: WorkspaceMode;
   workspacePath: string;
   branchName?: string;
@@ -438,6 +447,7 @@ export type KernelCommand =
       actor: string;
       actorTurnId?: string;
       baseName: string;
+      archetype?: MemberArchetype;
       profile: string;
       model?: string;
       brief: string;

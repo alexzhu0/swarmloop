@@ -4,14 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
-import { buildClaudeInvocation, parseClaudeJsonOutput } from "../adapters/agents/claude.ts";
-import { buildCodexInvocation, parseCodexJsonlOutput } from "../adapters/agents/codex.ts";
+import {
+  buildClaudeInvocation,
+  claudeAdapter,
+  DEFAULT_SWARMLOOP_CLI_PATH as CLAUDE_SWARMLOOP_CLI_PATH,
+  parseClaudeJsonOutput,
+} from "../adapters/agents/claude.ts";
+import {
+  buildCodexInvocation,
+  DEFAULT_SWARMLOOP_CLI_PATH as CODEX_SWARMLOOP_CLI_PATH,
+  parseCodexJsonlOutput,
+} from "../adapters/agents/codex.ts";
 import { buildCommandInvocation } from "../adapters/agents/command.ts";
 import { buildDshInvocation, parseDshJsonlOutput } from "../adapters/agents/dsh.ts";
 import { buildOpenClawInvocation, parseOpenClawJsonOutput } from "../adapters/agents/openclaw.ts";
 import { buildPiInvocation, preparePiSessionFile } from "../adapters/agents/pi.ts";
 import { DEFAULT_PROFILES, ProfileRegistry } from "../adapters/agents/registry.ts";
-import type { AgentTurnInput } from "../adapters/agents/types.ts";
+import { resolveTurnSandboxConfig, type AgentTurnInput } from "../adapters/agents/types.ts";
 import { handleMcpMessage, startMcpStdioServer } from "../cli/mcp.ts";
 import swarmloopPiExtension, { type PiToolDefinition } from "../integrations/pi/swarmloop-extension.ts";
 import { startKernelHttpServer } from "../kernel/http.ts";
@@ -353,13 +362,42 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
     }
   });
 
-  it("builds Claude, Codex, and Command invocations and parses structured JSON outputs", () => {
+  it("builds Claude, Codex, and Command invocations (with auto-MCP and opt-out) and parses structured JSON outputs", () => {
     const base = makeBaseTurnInput("/tmp/state");
     base.profile = DEFAULT_PROFILES.claude;
     base.sessionRef = { profile: "claude", sessionId: "cl-sess-99" };
     const clInv = buildClaudeInvocation(base);
     assert.ok(clInv.args.includes("--resume"));
     assert.ok(clInv.args.includes("cl-sess-99"));
+    const mcpIdx = clInv.args.indexOf("--mcp-config");
+    assert.ok(mcpIdx >= 0, "Claude should auto-inject --mcp-config by default");
+    const expectedMcpPath = path.join(path.resolve("/tmp/state"), "context", "swm-x", "mcp-t-1.json");
+    assert.equal(clInv.args[mcpIdx + 1], expectedMcpPath);
+    assert.equal(clInv.mcpConfigPath, expectedMcpPath);
+    const parsedMcpCfg = JSON.parse(clInv.mcpConfigJson ?? "{}") as {
+      mcpServers?: {
+        swarmloop?: {
+          command?: string;
+          args?: string[];
+          env?: Record<string, string>;
+        };
+      };
+    };
+    assert.equal(parsedMcpCfg.mcpServers?.swarmloop?.command, "node");
+    assert.deepEqual(parsedMcpCfg.mcpServers?.swarmloop?.args, [CLAUDE_SWARMLOOP_CLI_PATH, "mcp"]);
+    assert.deepEqual(parsedMcpCfg.mcpServers?.swarmloop?.env, {
+      SWARMLOOP_API_URL: "http://127.0.0.1:7788",
+      SWARMLOOP_TOKEN: "secret-token",
+      SWARMLOOP_SWARM_ID: "swm-x",
+    });
+
+    // Claude autoMcp: false opt-out
+    const clNoMcp = buildClaudeInvocation({
+      ...base,
+      profile: { ...DEFAULT_PROFILES.claude, config: { autoMcp: false } },
+    });
+    assert.equal(clNoMcp.args.includes("--mcp-config"), false);
+    assert.equal(clNoMcp.mcpConfigPath, undefined);
 
     const clOut = parseClaudeJsonOutput(
       JSON.stringify({
@@ -376,18 +414,40 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
 
     base.profile = DEFAULT_PROFILES.codex;
     base.sessionRef = { profile: "codex", sessionId: "thr-42" };
-    const cxInv = buildCodexInvocation(base);
-    assert.deepEqual(cxInv.args.slice(0, 4), ["exec", "resume", "--json", "thr-42"]);
+    const cxInv = buildCodexInvocation(base, { outerSandboxActive: false });
+    assert.deepEqual(cxInv.args.slice(0, 3), ["exec", "resume", "--json"]);
+    assert.ok(cxInv.args.includes('mcp_servers.swarmloop.command="node"'));
+    assert.ok(
+      cxInv.args.includes(
+        `mcp_servers.swarmloop.args=${JSON.stringify([CODEX_SWARMLOOP_CLI_PATH, "mcp"])}`,
+      ),
+    );
+    assert.ok(
+      cxInv.args.includes(
+        'mcp_servers.swarmloop.env={SWARMLOOP_API_URL="http://127.0.0.1:7788",SWARMLOOP_TOKEN="secret-token",SWARMLOOP_SWARM_ID="swm-x"}',
+      ),
+    );
+    assert.deepEqual(cxInv.args.slice(-2), ["thr-42", "Implement feature"]);
+
+    // Codex autoMcp: false opt-out
+    const cxNoMcp = buildCodexInvocation(
+      {
+        ...base,
+        profile: { ...DEFAULT_PROFILES.codex, config: { autoMcp: false } },
+      },
+      { outerSandboxActive: false },
+    );
+    assert.deepEqual(cxNoMcp.args, ["exec", "resume", "--json", "thr-42", "Implement feature"]);
 
     // When outer OS sandbox is active, Codex bypasses its redundant inner sandbox (both Turn 1 & resume)
     const cxSandboxedResume = buildCodexInvocation(base, { outerSandboxActive: true });
-    assert.deepEqual(cxSandboxedResume.args.slice(0, 5), [
+    assert.deepEqual(cxSandboxedResume.args.slice(0, 4), [
       "exec",
       "resume",
       "--json",
       "--dangerously-bypass-approvals-and-sandbox",
-      "thr-42",
     ]);
+    assert.deepEqual(cxSandboxedResume.args.slice(-2), ["thr-42", "Implement feature"]);
     const cxSandboxedT1 = buildCodexInvocation(
       { ...base, sessionRef: null },
       { outerSandboxActive: true },
@@ -397,6 +457,8 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       "--json",
       "--dangerously-bypass-approvals-and-sandbox",
     ]);
+    assert.ok(cxSandboxedT1.args.includes('mcp_servers.swarmloop.command="node"'));
+    assert.equal(cxSandboxedT1.args[cxSandboxedT1.args.length - 1], "Implement feature");
 
     const cxOut = parseCodexJsonlOutput(
       [
@@ -626,6 +688,172 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       }
     } finally {
       await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects role-specific archetype prompts, sets verifier readOnly OS sandbox, and cleans up Claude MCP config", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-phase2-"));
+    try {
+      // 1. Verify role-specific contracts in buildTurnPrompt (coordinator, author, verifier)
+      const store = new EventSourcedStore(tmpDir);
+      store.dispatch({
+        type: "CreateSwarm",
+        swarmId: "s-arch",
+        title: "Archetype Prompts",
+        goal: "Ship feature safely",
+        rootWorkspace: tmpDir,
+        coordinatorProfile: "codex",
+      });
+      store.dispatch({
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "coder-1",
+        profile: "codex",
+        brief: "Implement auth",
+        workspaceMode: "share",
+        owns: ["src/auth/**"],
+      });
+      store.dispatch({
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "verifier",
+        profile: "codex",
+        brief: "Audit auth diff",
+        workspaceMode: "inherit",
+      });
+
+      const swarm = store.getState().swarms["s-arch"];
+      const makeDummyTurn = (memberName: string) => ({
+        turnId: `t-${memberName}`,
+        swarmId: "s-arch",
+        memberName,
+        profile: "codex",
+        triggerPostSeqs: [1],
+        boardCursorStart: 0,
+        boardCursorEnd: swarm.board.length,
+        causalHop: 0,
+        status: "claimed" as const,
+        startedAtMs: 1000,
+        turnTokenHash: "h",
+        handoffMode: "initial" as const,
+      });
+
+      const coordPrompt = buildTurnPrompt({
+        swarm,
+        member: swarm.members.coordinator,
+        turn: makeDummyTurn("coordinator"),
+        unreadPosts: swarm.board,
+        contextFile: path.join(tmpDir, "c.json"),
+      });
+      assert.match(coordPrompt, /COORDINATOR CONTRACT:/);
+      assert.match(coordPrompt, /NEVER write or edit product code directly/);
+      assert.match(coordPrompt, /#seq/);
+      assert.match(coordPrompt, /wakeup doorbell/);
+      assert.match(coordPrompt, /merge: true/);
+
+      const authorPrompt = buildTurnPrompt({
+        swarm,
+        member: swarm.members["coder-1"],
+        turn: makeDummyTurn("coder-1"),
+        unreadPosts: swarm.board,
+        contextFile: path.join(tmpDir, "a.json"),
+      });
+      assert.match(authorPrompt, /AUTHOR CONTRACT:/);
+      assert.match(authorPrompt, /`owns` globs/);
+      assert.match(authorPrompt, /git add/);
+      assert.match(authorPrompt, /\[done\]/);
+
+      const verifierPrompt = buildTurnPrompt({
+        swarm,
+        member: swarm.members.verifier,
+        turn: makeDummyTurn("verifier"),
+        unreadPosts: swarm.board,
+        contextFile: path.join(tmpDir, "v.json"),
+      });
+      assert.match(verifierPrompt, /VERIFIER CONTRACT:/);
+      assert.match(verifierPrompt, /read-only auditor/);
+      assert.match(verifierPrompt, /git diff HEAD\.\.\.<authorBranch>/);
+      assert.match(verifierPrompt, /\[verified\]/);
+
+      // 2. Verify resolveTurnSandboxConfig auto-enables readOnly for verifier + inherit
+      const verifierSandbox = resolveTurnSandboxConfig({
+        ...makeBaseTurnInput(tmpDir),
+        archetype: "verifier",
+        workspaceMode: "inherit",
+        rootWorkspace: tmpDir,
+        cwd: tmpDir,
+        sandboxMode: "auto",
+      });
+      assert.equal(verifierSandbox?.readOnly, true);
+
+      const authorSandbox = resolveTurnSandboxConfig({
+        ...makeBaseTurnInput(tmpDir),
+        archetype: "author",
+        workspaceMode: "share",
+        rootWorkspace: tmpDir,
+        cwd: path.join(tmpDir, "wt"),
+        sandboxMode: "auto",
+      });
+      assert.equal(authorSandbox?.readOnly, undefined);
+
+      // 3. Verify claudeAdapter writes 0o600 ephemeral MCP config and removes it in finally (success & error)
+      const mockClaudeBin = path.join(tmpDir, "mock-claude.mjs");
+      fs.writeFileSync(
+        mockClaudeBin,
+        [
+          `#!${process.execPath}`,
+          'import fs from "node:fs";',
+          'const idx = process.argv.indexOf("--mcp-config");',
+          'const cfgPath = idx >= 0 ? process.argv[idx + 1] : "";',
+          'if (!cfgPath || !fs.existsSync(cfgPath)) process.exit(2);',
+          'const mode = fs.statSync(cfgPath).mode & 0o777;',
+          'const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));',
+          'if (process.env.FORCE_FAIL === "1") process.exit(3);',
+          'console.log(JSON.stringify({ result: JSON.stringify({ mode, env: cfg.mcpServers.swarmloop.env }), session_id: "cl-ok" }));',
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      const clInput: AgentTurnInput = {
+        ...makeBaseTurnInput(tmpDir),
+        turnId: "t-ephem-1",
+        profile: {
+          ...DEFAULT_PROFILES.claude,
+          program: mockClaudeBin,
+        },
+        cwd: tmpDir,
+        sandboxMode: "off",
+      };
+      const okRes = await claudeAdapter.runTurn(clInput);
+      assert.equal(okRes.error, undefined);
+      const observed = JSON.parse(okRes.text) as { mode: number; env: Record<string, string> };
+      assert.equal(observed.mode, 0o600);
+      assert.equal(observed.env.SWARMLOOP_TOKEN, "secret-token");
+      assert.equal(observed.env.SWARMLOOP_SWARM_ID, "swm-x");
+
+      const expectedFile = path.join(tmpDir, "context", "swm-x", "mcp-t-ephem-1.json");
+      assert.equal(fs.existsSync(expectedFile), false, "ephemeral MCP config must be deleted after turn");
+
+      // Also verify cleanup happens when subprocess fails
+      const failInput: AgentTurnInput = {
+        ...clInput,
+        turnId: "t-ephem-fail",
+        profile: {
+          ...clInput.profile,
+          env: { FORCE_FAIL: "1" },
+        },
+      };
+      const failRes = await claudeAdapter.runTurn(failInput);
+      assert.ok(failRes.error);
+      assert.equal(
+        fs.existsSync(path.join(tmpDir, "context", "swm-x", "mcp-t-ephem-fail.json")),
+        false,
+        "ephemeral MCP config must be deleted even on subprocess failure",
+      );
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

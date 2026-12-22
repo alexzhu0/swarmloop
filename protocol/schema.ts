@@ -1,4 +1,4 @@
-import type { WorkspaceMode } from "../kernel/types.ts";
+import type { MemberArchetype, WorkspaceMode } from "../kernel/types.ts";
 
 export class ValidationError extends Error {
   readonly code = "INVALID_PAYLOAD";
@@ -64,8 +64,17 @@ export function parseWorkspaceMode(val: unknown): WorkspaceMode {
   throw new ValidationError(`Invalid workspace mode '${String(val)}': expected inherit, share, or branch.`);
 }
 
+export function parseOptionalMemberArchetype(val: unknown): MemberArchetype | undefined {
+  if (val === undefined || val === null || val === "") return undefined;
+  if (val === "coordinator" || val === "author" || val === "verifier") return val;
+  throw new ValidationError(
+    `Invalid member archetype '${String(val)}': expected coordinator, author, or verifier.`,
+  );
+}
+
 export interface SwarmReceiptAdd {
   name: string;
+  archetype?: MemberArchetype;
   profile?: string;
   model?: string;
   brief: string;
@@ -123,6 +132,7 @@ export function validateReceiptOps(raw: unknown): ParsedReceiptOps {
       if (!isRecord(item)) throw new ValidationError("Each 'add' item must be an object.");
       return {
         name: requireString(item, "name"),
+        archetype: parseOptionalMemberArchetype(item.archetype),
         profile: optionalString(item, "profile"),
         model: optionalString(item, "model"),
         brief: requireString(item, "brief"),

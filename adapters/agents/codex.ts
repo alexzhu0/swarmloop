@@ -1,3 +1,5 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildTurnEnv,
   formatSpawnFailure,
@@ -10,9 +12,31 @@ import {
   type AgentTurnOutput,
 } from "./types.ts";
 
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_SWARMLOOP_CLI_PATH = path.resolve(THIS_DIR, "../../bin/swarmloop.ts");
+
 export interface CodexInvocation {
   program: string;
   args: string[];
+}
+
+function buildCodexAutoMcpArgs(input: AgentTurnInput): string[] {
+  if (input.profile.config?.autoMcp === false) {
+    return [];
+  }
+  const cliPath =
+    typeof input.profile.config?.mcpCliPath === "string" && input.profile.config.mcpCliPath.trim()
+      ? input.profile.config.mcpCliPath.trim()
+      : DEFAULT_SWARMLOOP_CLI_PATH;
+  const envToml = `{SWARMLOOP_API_URL=${JSON.stringify(input.apiUrl)},SWARMLOOP_TOKEN=${JSON.stringify(input.turnToken)},SWARMLOOP_SWARM_ID=${JSON.stringify(input.swarmId)}}`;
+  return [
+    "-c",
+    `mcp_servers.swarmloop.command=${JSON.stringify("node")}`,
+    "-c",
+    `mcp_servers.swarmloop.args=${JSON.stringify([cliPath, "mcp"])}`,
+    "-c",
+    `mcp_servers.swarmloop.env=${envToml}`,
+  ];
 }
 
 export function buildCodexInvocation(
@@ -25,11 +49,13 @@ export function buildCodexInvocation(
   // bypass Codex's redundant inner sandbox so macOS does not reject nested sandbox_apply().
   const outerSandboxActive =
     options?.outerSandboxActive ?? willApplyOsSandbox(resolveTurnSandboxConfig(input));
+  const mcpArgs = buildCodexAutoMcpArgs(input);
 
   if (input.sessionRef?.sessionId) {
     const args = ["exec", "resume", "--json"];
     if (outerSandboxActive) args.push("--dangerously-bypass-approvals-and-sandbox");
     if (model) args.push("-m", model);
+    args.push(...mcpArgs);
     args.push(input.sessionRef.sessionId, input.prompt);
     return { program, args };
   }
@@ -37,6 +63,7 @@ export function buildCodexInvocation(
   const args = ["exec", "--json"];
   if (outerSandboxActive) args.push("--dangerously-bypass-approvals-and-sandbox");
   if (model) args.push("-m", model);
+  args.push(...mcpArgs);
   args.push(input.prompt);
   return { program, args };
 }

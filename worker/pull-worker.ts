@@ -536,6 +536,7 @@ export class SwarmPullWorker {
         turnId: job.turnId,
         memberName: job.memberName,
         role: member.role,
+        archetype: member.archetype ?? job.archetype,
         profile,
         cwd: job.workspacePath,
         rootWorkspace: swarm.rootWorkspace,
@@ -595,6 +596,7 @@ export class SwarmPullWorker {
             await jobClient.action(job.swarmId, {
               action: "add",
               name: addItem.name,
+              archetype: addItem.archetype,
               profile: addItem.profile,
               model: addItem.model,
               brief: addItem.brief,

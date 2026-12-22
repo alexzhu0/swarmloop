@@ -1,5 +1,5 @@
 import { SwarmHttpClient } from "../protocol/client.ts";
-import type { WorkspaceMode } from "../kernel/types.ts";
+import type { MemberArchetype, WorkspaceMode } from "../kernel/types.ts";
 
 export interface McpJsonRpcRequest {
   jsonrpc: "2.0";
@@ -35,6 +35,11 @@ export const MCP_TOOLS = [
         name: {
           type: "string",
           description: "Roster member name (or base name for n/tasks, or 'all' for model switch).",
+        },
+        archetype: {
+          type: "string",
+          enum: ["coordinator", "author", "verifier"],
+          description: "Optional role archetype for action:'add' (coordinator, author, or read-only verifier).",
         },
         brief: {
           type: "string",
@@ -241,6 +246,7 @@ export async function executeSwarmToolCall(
           const roster = Object.values(swarm.members).map((m) => ({
             name: m.name,
             role: m.role,
+            archetype: m.archetype,
             profile: m.profile,
             model: m.model,
             state: m.state,
@@ -269,6 +275,10 @@ export async function executeSwarmToolCall(
           const res = await ctx.client.action(swarmId, {
             action: "add",
             name: String(args.name ?? ""),
+            archetype:
+              typeof args.archetype === "string"
+                ? (args.archetype as MemberArchetype)
+                : undefined,
             brief: String(args.brief ?? ""),
             profile: typeof args.profile === "string" ? args.profile : undefined,
             model: typeof args.model === "string" ? args.model : undefined,

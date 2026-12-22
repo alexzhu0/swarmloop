@@ -612,6 +612,7 @@ export class SwarmSupervisor {
         turnId: turn.turnId,
         memberName: member.name,
         role: member.role,
+        archetype: member.archetype,
         profile,
         cwd: member.workspacePath,
         rootWorkspace: swarmBefore.rootWorkspace,
@@ -669,6 +670,7 @@ export class SwarmSupervisor {
             await client.action(swarmId, {
               action: "add",
               name: addItem.name,
+              archetype: addItem.archetype,
               profile: addItem.profile,
               model: addItem.model,
               brief: addItem.brief,

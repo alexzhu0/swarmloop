@@ -7,7 +7,7 @@ import { DesktopChannel, type ChannelNotifier } from "../adapters/channels/deskt
 import { WebhookChannel, type WebhookTemplate } from "../adapters/channels/webhook.ts";
 import { isLoopbackHost, startKernelHttpServer } from "../kernel/http.ts";
 import { EventSourcedStore } from "../kernel/store.ts";
-import type { WorkspaceMode } from "../kernel/types.ts";
+import type { MemberArchetype, WorkspaceMode } from "../kernel/types.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
 import { renderDashboardHtml } from "../ui/dashboard.ts";
 import { SwarmPullWorker } from "../worker/pull-worker.ts";
@@ -91,7 +91,7 @@ Usage:
   swarmloop doctor [--json]
   swarmloop demo
   swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh] [--max-session-tokens <N>] [--verify-command "<cmd>"]
-  swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--owns "<glob>"] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
+  swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--archetype author|verifier|coordinator] [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--owns "<glob>"] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
   swarmloop post --swarm <id> [--as human|coordinator] [--channel main] "Message mentioning @member"
   swarmloop ask --swarm <id> --key <k> --title "..." --text "..." --options "Opt A" --options "Opt B"
   swarmloop answer --swarm <id> --card <cardId> --option "Opt A"
@@ -450,6 +450,7 @@ export async function runCli(argv: string[]): Promise<void> {
         action: "add",
         actor: getStr(flags, "as"),
         name,
+        archetype: getStr(flags, "archetype") as MemberArchetype | undefined,
         brief,
         profile: getStr(flags, "profile"),
         model: getStr(flags, "model"),

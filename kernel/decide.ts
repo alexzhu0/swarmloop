@@ -8,12 +8,14 @@ import {
   type HandoffMode,
   type KernelCommand,
   type LedgerEvent,
+  type MemberArchetype,
   type MemberState,
   type StoreState,
   type SwarmLimits,
   type SwarmState,
   type TrustTier,
   type TurnRecord,
+  type WorkspaceMode,
 } from "./types.ts";
 import {
   expandMemberNames,
@@ -27,6 +29,21 @@ import { getMemberUnreadPosts, hasTurnAuthoredBoardAction, listReadyMembers } fr
 
 function nextId(seed: string, suffix: string, index: number): string {
   return `${seed}-${suffix}-${index}`;
+}
+
+function resolveWorkerArchetype(
+  explicit: MemberArchetype | undefined,
+  name: string,
+  workspaceMode: WorkspaceMode,
+): MemberArchetype {
+  if (explicit) return explicit;
+  if (workspaceMode === "share" || workspaceMode === "branch") {
+    return "author";
+  }
+  if (/^(?:verif|review|audit)/i.test(name)) {
+    return "verifier";
+  }
+  return "author";
 }
 
 function getSwarmOrThrow(state: StoreState, swarmId: string): SwarmState {
@@ -341,9 +358,15 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           memberOwnsRaw && memberOwnsRaw.length > 0
             ? memberOwnsRaw.map((g) => g.trim()).filter(Boolean)
             : undefined;
+        const archetype = resolveWorkerArchetype(
+          spec.archetype ?? command.archetype,
+          spec.name,
+          spec.workspaceMode,
+        );
         const member: MemberState = {
           name: spec.name,
           role: "worker",
+          archetype,
           parentName: command.actor,
           profile: command.profile,
           model: command.model,

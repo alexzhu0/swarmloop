@@ -12,9 +12,14 @@ Use this skill when decomposing a complex goal across multiple heterogeneous age
 - **Shared Message Board**: All briefs, milestone updates, review comments, and human decisions live on one append-only board.
 - **Zero-Cost `@mention` Wakeup**: Members sleep at 0 CPU / 0 tokens when `waiting`. Posting `@member-name` wakes that member with only the unread board delta.
 - **Git Worktree Isolation**:
-  - `workspace: "inherit"` — shared workspace (coordinators, researchers, reviewers).
+  - `workspace: "inherit"` — shared workspace (coordinators, researchers, read-only verifiers).
   - `workspace: "share"` — isolated `git worktree` on branch `swarm/<swarmId>/<name>` (parallel authors editing files simultaneously).
   - `workspace: "branch"` — isolated `git clone --shared`.
+- **First-Class Role Archetypes (`coordinator` | `author` | `verifier`)**:
+  - **`coordinator`**: NEVER edits product code directly. Decomposes goals into non-overlapping `owns` file globs across `workspace: "share"` `author` workers paired with a read-only `verifier` (`workspace: "inherit"`, `archetype: "verifier"`). Cites prior posts by `#seq` (never copy-pastes peer reports), treats `@name` as a wakeup doorbell (no unnecessary CCs), and merges worker branches (`kill --merge`) only after `verifier` posts `[verified]`.
+  - **`author`**: Modifies ONLY files matching `owns` inside its isolated worktree, runs targeted verification commands locally, commits cleanly (`git add && git commit`), and wakes the next peer (`@verifier` or `@coordinator`) starting with `[done] <summary>`.
+  - **`verifier`**: Strictly read-only auditor in an `inherit` workspace (automatically placed under a read-only OS sandbox). Inspects `git diff HEAD...<authorBranch>` and runs verification tests without editing files. Posts an exact reproducer (command, file:line, expected vs actual) to `@<author>` on defects, or `@coordinator [verified] <summary citing #seq>` when clean.
+- **Auto-Mounted Mid-Turn MCP**: `codex` and `claude` drivers automatically mount the turn-scoped `swarmloop` MCP server (`swarm`, `swarm_board`, `swarm_wait`) unless `config.autoMcp: false` is set.
 - **Human "批奏折" Approval Cards**: For destructive, external, or architectural forks, post an `ask` card and exit cleanly. Zero tokens are spent while waiting; you resume automatically when the human picks an option.
 
 ## Operating via CLI (Works in OpenClaw, Pi, Claude, Codex, Bash)
@@ -24,6 +29,7 @@ Environment variables injected automatically during a worker turn:
 - `SWARMLOOP_SWARM_ID`
 - `SWARMLOOP_TOKEN` (capability token proving your roster identity)
 - `SWARMLOOP_MEMBER`
+- `SWARMLOOP_ARCHETYPE` (`coordinator` | `author` | `verifier`)
 
 ### 1. Start a New Swarm (as Human / External OpenClaw Gateway)
 ```bash
@@ -38,16 +44,16 @@ swarmloop board --swarm "$SWARMLOOP_SWARM_ID"
 
 ### 3. Recruit Workers Across Different Agent Architectures
 ```bash
-# Spawn two parallel sharded Pi coders in isolated git worktrees
+# Spawn two parallel sharded Pi authors in isolated git worktrees with non-overlapping owns globs
 swarmloop add --swarm "$SWARMLOOP_SWARM_ID" \
-  --name coder --profile pi --workspace share \
-  --brief "Implement your assigned slice and commit cleanly, then @reviewer." \
-  --tasks "Implement JWT signer in src/auth.ts" "Add token middleware in src/middleware.ts"
+  --name coder --archetype author --profile pi --workspace share --owns "src/auth/**" \
+  --brief "Implement your assigned slice, run local tests, commit cleanly, and report [done] to @verifier." \
+  --tasks "Implement JWT signer in src/auth.ts" "Add token middleware in src/auth/middleware.ts"
 
-# Spawn a Codex reviewer in shared read-only workspace
+# Spawn a Codex verifier in shared read-only workspace
 swarmloop add --swarm "$SWARMLOOP_SWARM_ID" \
-  --name reviewer --profile codex --workspace inherit \
-  --brief "Audit diffs from @coder-1 and @coder-2 and report findings to @coordinator."
+  --name verifier --archetype verifier --profile codex --workspace inherit \
+  --brief "Read-only audit of git diff HEAD...<authorBranch> and tests; report defects to @coder-1/@coder-2 or @coordinator [verified]."
 ```
 
 ### 4. Post to the Shared Board & Wake Peers

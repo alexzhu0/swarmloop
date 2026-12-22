@@ -1360,4 +1360,159 @@ describe("Pure Event-Sourced Swarm Kernel", () => {
     const replayed = replayLedger(createInitialStoreState(), allEvents);
     assert.deepEqual(replayed, st);
   });
+
+  it("assigns and infers member archetypes across kernel, HTTP, and MCP", async () => {
+    let st = createInitialStoreState();
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "CreateSwarm",
+        swarmId: "s-arch",
+        title: "Archetypes",
+        goal: "Verify archetype inference and propagation",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+      },
+      1000,
+      "c1",
+    ));
+    assert.equal(st.swarms["s-arch"].members.coordinator.archetype, "coordinator");
+
+    // Share/branch workspaces infer "author" even if named like a reviewer
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "reviewer-share",
+        profile: "prof-b",
+        brief: "Edit branch",
+        workspaceMode: "share",
+      },
+      1001,
+      "a1",
+    ));
+    assert.equal(st.swarms["s-arch"].members["reviewer-share"].archetype, "author");
+
+    // Inherit workspace infers "verifier" for /^(?:verif|review|audit)/i names, else "author"
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "verifier",
+        profile: "prof-b",
+        brief: "Audit",
+        workspaceMode: "inherit",
+      },
+      1002,
+      "a2",
+    ));
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "audit-sec",
+        profile: "prof-b",
+        brief: "Security audit",
+        workspaceMode: "inherit",
+      },
+      1003,
+      "a3",
+    ));
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "helper",
+        profile: "prof-b",
+        brief: "Research",
+        workspaceMode: "inherit",
+      },
+      1004,
+      "a4",
+    ));
+    // Explicit archetype overrides name inference
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s-arch",
+        actor: "coordinator",
+        baseName: "qa-1",
+        archetype: "verifier",
+        profile: "prof-b",
+        brief: "Explicit verifier",
+        workspaceMode: "inherit",
+      },
+      1005,
+      "a5",
+    ));
+    assert.equal(st.swarms["s-arch"].members.verifier.archetype, "verifier");
+    assert.equal(st.swarms["s-arch"].members["audit-sec"].archetype, "verifier");
+    assert.equal(st.swarms["s-arch"].members.helper.archetype, "author");
+    assert.equal(st.swarms["s-arch"].members["qa-1"].archetype, "verifier");
+
+    // HTTP + MCP propagation + validation
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-arch-http-"));
+    const store = new EventSourcedStore(tmpDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "s-http-arch",
+        title: "HTTP Archetypes",
+        goal: "Test MCP and HTTP add archetype",
+        rootWorkspace: tmpDir,
+        coordinatorProfile: "prof-a",
+      });
+
+      const addToolRes = await executeSwarmToolCall(
+        { client, defaultSwarmId: "s-http-arch" },
+        "swarm",
+        {
+          action: "add",
+          name: "qa-mcp",
+          archetype: "verifier",
+          workspace: "inherit",
+          brief: "Verify diffs",
+        },
+      );
+      assert.equal(addToolRes.isError, undefined);
+
+      const statusRes = await executeSwarmToolCall(
+        { client, defaultSwarmId: "s-http-arch" },
+        "swarm",
+        { action: "status" },
+      );
+      const statusJson = JSON.parse(statusRes.text) as {
+        roster: Array<{ name: string; archetype?: string }>;
+      };
+      assert.equal(statusJson.roster.find((m) => m.name === "coordinator")?.archetype, "coordinator");
+      assert.equal(statusJson.roster.find((m) => m.name === "qa-mcp")?.archetype, "verifier");
+
+      const claim = await client.claimJob({ swarmId: "s-http-arch", memberName: "qa-mcp" });
+      assert.equal(claim.job?.archetype, "verifier");
+
+      await assert.rejects(
+        () =>
+          client.action("s-http-arch", {
+            action: "add",
+            name: "bad-arch",
+            archetype: "invalid" as unknown as "author",
+            brief: "Nope",
+          }),
+        /Invalid member archetype/,
+      );
+    } finally {
+      await server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
