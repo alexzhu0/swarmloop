@@ -199,7 +199,23 @@ describe("Pure Event-Sourced Swarm Kernel", () => {
     ));
     assert.equal(st.swarms.s2.members.helper.state, "killed");
 
-    // Coordinator CAN switch group "w" (w-1, w-2) to another profile
+    // Add an unrelated worker whose name shares the "w-" prefix but is not part of numeric group "w"
+    ({ state: st } = runPure(
+      st,
+      {
+        type: "AddMembers",
+        swarmId: "s2",
+        actor: "coordinator",
+        baseName: "w-extra",
+        profile: "prof-b",
+        brief: "Unrelated worker",
+        workspaceMode: "inherit",
+      },
+      1004.5,
+      "a3",
+    ));
+
+    // Coordinator CAN switch group "w" (w-1, w-2) to another profile without affecting w-extra
     ({ state: st } = runPure(
       st,
       { type: "SwitchModel", swarmId: "s2", actor: "coordinator", targetName: "w", profile: "prof-c" },
@@ -209,6 +225,7 @@ describe("Pure Event-Sourced Swarm Kernel", () => {
     assert.equal(st.swarms.s2.members["w-1"].profile, "prof-c");
     assert.equal(st.swarms.s2.members["w-2"].profile, "prof-c");
     assert.equal(st.swarms.s2.members["w-1"].previousProfile, "prof-b");
+    assert.equal(st.swarms.s2.members["w-extra"].profile, "prof-b");
   });
 
   it("trips causal hop TTL breaker (>maxCausalHops) and resumes on human card answer", () => {

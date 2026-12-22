@@ -19,6 +19,7 @@ import {
   assertDiskAutoSnapshotLifecycle,
   assertDiskSnapshotReplayEquivalence,
   createShadowModel,
+  hashStoreState,
   observeEventsForShadow,
   type SnapshotCorruptionKind,
 } from "./invariants.ts";
@@ -66,6 +67,8 @@ const CORRUPTION_KINDS: readonly SnapshotCorruptionKind[] = [
   "truncated_json",
   "bad_version",
   "seq_ahead",
+  "lastseq_mismatch",
+  "bad_idempotency_keys",
   "malformed_swarm",
 ];
 
@@ -521,7 +524,7 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
         const archivedChannels = Object.values(swarm.channels)
           .filter((c) => c.archived)
           .map((c) => c.name);
-        const groupBases = getActiveGroupBases(swarm, 2);
+        const groupBases = getActiveGroupBases(swarm, 1);
 
         // Probe archived channel rejections when any archived channel exists
         if (archivedChannels.length > 0 && prng.chance(0.28)) {
@@ -757,7 +760,7 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
       } else if (roll < 0.94) {
         const workers = living.filter((n) => n !== "coordinator");
         const killedMembers = getKilledMembers(swarm);
-        const groupBases = getActiveGroupBases(swarm, 2);
+        const groupBases = getActiveGroupBases(swarm, 1);
 
         // Killed-name tombstone non-reuse & killed-actor rejection probes
         if (killedMembers.length > 0 && prng.chance(0.28)) {
@@ -878,15 +881,28 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
           stats.illegalOwnershipRejected += 1;
         } else if (groupBases.length > 0 && workers.length > 3 && prng.chance(0.55)) {
           const targetBase = prng.pick(groupBases);
-          const expectedVictims = Object.values(swarm.members)
-            .filter((m) => m.state !== "killed" && isGroupMemberMatch(m.name, targetBase))
-            .map((m) => m.name)
-            .sort();
+          const groupMembers = Object.values(swarm.members).filter(
+            (m) => m.state !== "killed" && isGroupMemberMatch(m.name, targetBase),
+          );
+          const expectedVictims = groupMembers.map((m) => m.name).sort();
+          const sharedParent =
+            groupMembers.length > 0 &&
+            groupMembers.every((m) => m.parentName === groupMembers[0].parentName)
+              ? groupMembers[0].parentName
+              : undefined;
+          const killActor =
+            sharedParent &&
+            sharedParent !== "human" &&
+            sharedParent !== "coordinator" &&
+            swarm.members[sharedParent]?.state !== "killed" &&
+            prng.chance(0.5)
+              ? sharedParent
+              : "coordinator";
           const killEvents = applyCommand(
             {
               type: "KillMember",
               swarmId,
-              actor: "coordinator",
+              actor: killActor,
               targetName: targetBase,
               reason: "sim group rotation",
             },
@@ -981,7 +997,7 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
       assertDiskAutoSnapshotLifecycle({ seed: config.seed, epochIdx, nowMs });
     }
     totalEvents += ledger.length;
-    finalHash.update(JSON.stringify(state));
+    finalHash.update(hashStoreState(state));
   }
 
   stats.totalEvents = totalEvents;

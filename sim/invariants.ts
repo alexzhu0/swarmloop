@@ -465,6 +465,8 @@ export type SnapshotCorruptionKind =
   | "truncated_json"
   | "bad_version"
   | "seq_ahead"
+  | "lastseq_mismatch"
+  | "bad_idempotency_keys"
   | "malformed_swarm";
 
 export interface DiskSnapshotCheckOptions {
@@ -613,6 +615,28 @@ export function assertDiskSnapshotReplayEquivalence(
             snapshotSeq: liveState.lastSeq + 42,
             state: { swarms: {}, lastSeq: liveState.lastSeq + 42 },
             idempotencyKeys: [],
+          }),
+          "utf8",
+        );
+      } else if (corruptKind === "lastseq_mismatch") {
+        fs.writeFileSync(
+          snapPath,
+          JSON.stringify({
+            version: SNAPSHOT_VERSION,
+            snapshotSeq: expectedSnapSeq,
+            state: { swarms: {}, lastSeq: expectedSnapSeq + 1 },
+            idempotencyKeys: [],
+          }),
+          "utf8",
+        );
+      } else if (corruptKind === "bad_idempotency_keys") {
+        fs.writeFileSync(
+          snapPath,
+          JSON.stringify({
+            version: SNAPSHOT_VERSION,
+            snapshotSeq: expectedSnapSeq,
+            state: { swarms: {}, lastSeq: expectedSnapSeq },
+            idempotencyKeys: ["ok-key", 12345],
           }),
           "utf8",
         );
@@ -858,6 +882,28 @@ export function assertDiskAutoSnapshotLifecycle(params: {
     assert.equal(fallback.getLoadStats().loadedFromSnapshot, false);
     assert.ok(fallback.getLoadStats().fallbackReason);
     assert.equal(hashStoreState(fallback.getState()), liveHash);
+
+    // Mid-lease crash recovery on the auto-snapshotted store + post-recovery snapshot equivalence
+    const engBefore = reloaded.getState().swarms[swarmId].members["eng-1"];
+    assert.equal(engBefore.state, "working");
+    const engTurnBefore = reloaded.getState().swarms[swarmId].turns[engBefore.activeTurnId!];
+    const recovered = reloaded.recoverOrphanedTurns(t + 10);
+    assert.equal(recovered.length, 1);
+    const engAfter = reloaded.getState().swarms[swarmId].members["eng-1"];
+    assert.equal(engAfter.state, "stopped");
+    assert.equal(engAfter.activeTurnId, null);
+    assert.equal(engAfter.boardCursor, engTurnBefore.boardCursorStart);
+
+    reloaded.writeSnapshot();
+    const postRecHash = hashStoreState(reloaded.getState());
+    const postRecSnap = new EventSourcedStore(tmpDir, { snapshotIntervalEvents: 6 });
+    assert.equal(postRecSnap.getLoadStats().loadedFromSnapshot, true);
+    assert.equal(hashStoreState(postRecSnap.getState()), postRecHash);
+
+    fs.unlinkSync(postRecSnap.snapshotPath);
+    const postRecFull = new EventSourcedStore(tmpDir, { snapshotIntervalEvents: 6 });
+    assert.equal(postRecFull.getLoadStats().loadedFromSnapshot, false);
+    assert.equal(hashStoreState(postRecFull.getState()), postRecHash);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

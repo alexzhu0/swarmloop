@@ -14,33 +14,57 @@ function getFlagValue(args: string[], flag: string): string | undefined {
   return undefined;
 }
 
-function parseIntFlag(args: string[], flag: string, fallback: number): number {
+function parseIntFlag(
+  args: string[],
+  flag: string,
+  fallback: number,
+  options?: { min?: number },
+): number {
   const raw = getFlagValue(args, flag);
   if (raw !== undefined) {
-    const val = Number.parseInt(raw, 10);
-    if (Number.isFinite(val)) return val;
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+      throw new Error(`Invalid integer for ${flag}: '${raw}'`);
+    }
+    const val = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(val) || (options?.min !== undefined && val < options.min)) {
+      throw new Error(
+        `Invalid value for ${flag}: '${raw}'${options?.min !== undefined ? ` (expected >= ${options.min})` : ""}`,
+      );
+    }
+    return val;
   }
   return fallback;
 }
 
 function parseSeedsFlag(args: string[]): number[] | null {
   const raw = getFlagValue(args, "--seeds");
-  if (!raw) return null;
-  const seeds = raw
+  if (raw === undefined) return null;
+  const parts = raw
     .split(",")
-    .map((s) => Number.parseInt(s.trim(), 10))
-    .filter((n) => Number.isFinite(n));
-  if (seeds.length === 0) {
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parts.length === 0) {
     throw new Error(`Invalid --seeds list: '${raw}'`);
   }
+  const seeds = parts.map((part) => {
+    if (!/^-?\d+$/.test(part)) {
+      throw new Error(`Invalid seed '${part}' in --seeds '${raw}'`);
+    }
+    const n = Number.parseInt(part, 10);
+    if (!Number.isSafeInteger(n)) {
+      throw new Error(`Out-of-range seed '${part}' in --seeds '${raw}'`);
+    }
+    return n;
+  });
   return seeds;
 }
 
 const argv = process.argv.slice(2);
 const multiSeeds = parseSeedsFlag(argv);
-const steps = parseIntFlag(argv, "--steps", multiSeeds ? 10_000 : 25_000);
-const numSwarms = parseIntFlag(argv, "--swarms", 3);
-const epochSteps = parseIntFlag(argv, "--epoch-steps", 2_500);
+const steps = parseIntFlag(argv, "--steps", multiSeeds ? 10_000 : 25_000, { min: 1 });
+const numSwarms = parseIntFlag(argv, "--swarms", 3, { min: 1 });
+const epochSteps = parseIntFlag(argv, "--epoch-steps", 2_500, { min: 1 });
 const checkDeterminism = argv.includes("--check-determinism");
 
 const started = performance.now();

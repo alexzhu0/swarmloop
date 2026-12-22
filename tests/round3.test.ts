@@ -1616,6 +1616,19 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
         bindIdx > 0 && rtBwrap[bindIdx - 1] === "--bind" && rtBwrap[bindIdx + 1] === reftableDir,
         "Linux bwrap args should --bind .git/reftable when present",
       );
+      if (realReftableSupported) {
+        const sentinelRefsHeads = path.join(reftableRepoDir, ".git", "refs", "heads");
+        assert.equal(
+          rtBwrap.includes(sentinelRefsHeads),
+          false,
+          "Linux bwrap must NOT bind the .git/refs/heads reftable sentinel file writable",
+        );
+        assert.equal(
+          rtPaths.allowSubpaths.some((p) => p.includes(path.join(".git", "refs", "heads"))),
+          false,
+          "macOS Seatbelt allowSubpaths should not expose files-backend refs/heads on a pure reftable repo",
+        );
+      }
 
       // 3. On macOS with real git reftable support, execute a real sandboxed git commit inside the worktree
       if (process.platform === "darwin" && realReftableSupported) {
@@ -1632,7 +1645,11 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
                 echo "ESCAPE_SUCCEEDED"
                 exit 9
               fi
-              echo "ROOT_BLOCKED"
+              if echo "corrupt" > "${reftableRepoDir}/.git/refs/heads" 2>/dev/null; then
+                echo "SENTINEL_CORRUPTED"
+                exit 10
+              fi
+              echo "ROOT_AND_SENTINEL_BLOCKED"
             `,
           ],
           cwd: rtWt.workspacePath,
@@ -1647,7 +1664,7 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
           },
         });
         assert.equal(res.code, 0, `sandboxed reftable commit failed: ${res.stderr}`);
-        assert.match(res.stdout, /ROOT_BLOCKED/);
+        assert.match(res.stdout, /ROOT_AND_SENTINEL_BLOCKED/);
         assert.equal(fs.existsSync(path.join(reftableRepoDir, "escape.txt")), false);
         const commits = git(reftableRepoDir, ["rev-list", "--oneline", `HEAD..${rtWt.branchName}`]);
         assert.match(commits, /sandboxed reftable commit/);

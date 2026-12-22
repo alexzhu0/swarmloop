@@ -53,7 +53,7 @@ function canActorKillTarget(actor: string, target: MemberState): boolean {
   return target.parentName === actor;
 }
 
-function assertActorCanManageTarget(swarm: SwarmState, actor: string, target: MemberState): void {
+function assertActorCanManageTarget(actor: string, target: MemberState): void {
   if (actor === "human" || actor === "coordinator" || actor === "kernel") return;
   if (target.name === actor) return;
   if (target.parentName === actor) return;
@@ -407,10 +407,9 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       } else if (swarm.members[command.targetName]) {
         targets.push(swarm.members[command.targetName]);
       } else {
-        const prefix = `${command.targetName}-`;
         for (const member of Object.values(swarm.members)) {
           if (member.state === "killed") continue;
-          if (member.name.startsWith(prefix)) {
+          if (isGroupMemberMatch(member.name, command.targetName)) {
             targets.push(member);
           }
         }
@@ -427,7 +426,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       let pendingBoardPosts = 0;
 
       for (const target of targets) {
-        assertActorCanManageTarget(swarm, command.actor, target);
+        assertActorCanManageTarget(command.actor, target);
         if (target.state === "killed") {
           throw new KernelDecisionError("MEMBER_KILLED", `Cannot switch model of killed member '${target.name}'.`);
         }
@@ -473,7 +472,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
         if (exact.role === "coordinator") {
           throw new KernelDecisionError("FORBIDDEN_ACTION", "Cannot kill the coordinator member.");
         }
-        assertActorCanManageTarget(swarm, command.actor, exact);
+        assertActorCanManageTarget(command.actor, exact);
         if (exact.state === "killed") {
           return [];
         }
@@ -642,7 +641,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           if (target.state === "killed") {
             throw new KernelDecisionError("MEMBER_KILLED", `Killed member '${targetName}' cannot subscribe.`);
           }
-          assertActorCanManageTarget(swarm, command.actor, target);
+          assertActorCanManageTarget(command.actor, target);
           if (target.channels.includes(channel)) {
             return [];
           }
@@ -681,7 +680,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
               `Killed member '${targetName}' cannot unsubscribe.`,
             );
           }
-          assertActorCanManageTarget(swarm, command.actor, target);
+          assertActorCanManageTarget(command.actor, target);
           if (!target.channels.includes(channel)) {
             return [];
           }

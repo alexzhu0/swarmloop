@@ -4,7 +4,6 @@ import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { ProfileRegistry } from "../adapters/agents/registry.ts";
 import { registerScriptHandler } from "../adapters/agents/script.ts";
 import { resolveDshProgram } from "../adapters/agents/dsh.ts";
@@ -14,9 +13,6 @@ import { EventSourcedStore } from "../kernel/store.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
 import { renderDashboardHtml } from "../ui/dashboard.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
-
-const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(THIS_DIR, "..");
 
 interface CliVerificationRow {
   cli: string;

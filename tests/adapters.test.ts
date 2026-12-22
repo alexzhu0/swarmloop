@@ -581,6 +581,16 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
         const res = await statusTool.execute("call-1", { action: "status" });
         assert.equal(res.isError, false);
         assert.match(res.content[0].text, /s-mcp/);
+
+        // Verify SwarmHttpClient selects node:https for https:// URLs instead of throwing ERR_INVALID_PROTOCOL
+        const httpsClient = new SwarmHttpClient({ apiUrl: "https://127.0.0.1:1" });
+        await assert.rejects(
+          () => httpsClient.health(),
+          (err: unknown) => {
+            const code = (err as { code?: string })?.code;
+            return code !== "ERR_INVALID_PROTOCOL";
+          },
+        );
       } finally {
         if (prevUrl === undefined) delete process.env.SWARMLOOP_API_URL;
         else process.env.SWARMLOOP_API_URL = prevUrl;

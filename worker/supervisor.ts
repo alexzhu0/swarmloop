@@ -5,7 +5,7 @@ import {
   isPostVisibleToMember,
   listReadyMembers,
 } from "../kernel/query.ts";
-import { EventSourcedStore, hashTurnToken } from "../kernel/store.ts";
+import { type EventSourcedStore, hashTurnToken } from "../kernel/store.ts";
 import type { LedgerEvent, SwarmState, TurnErrorKind, TurnRecord } from "../kernel/types.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
 import {

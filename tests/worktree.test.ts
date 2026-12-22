@@ -4,6 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { startKernelHttpServer } from "../kernel/http.ts";
+import { EventSourcedStore } from "../kernel/store.ts";
+import { SwarmHttpClient } from "../protocol/client.ts";
 import {
   inspectWorkspaceLanding,
   provisionWorkspace,
@@ -378,6 +381,148 @@ describe("Git Worktree Workspace Isolation & Safe Landing", () => {
       assert.equal(fs.existsSync(path.join(repoDir, "worker3.ts")), true);
       assert.match(fs.readFileSync(path.join(repoDir, "shared.ts"), "utf8"), /from-coder-1\+coder-2/);
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("handles concurrent HTTP kill(merge:true) across 3 share worktrees + duplicate kill race cleanly", async () => {
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-wt-http-")));
+    const repoDir = path.join(tmpRoot, "repo");
+    const stateDir = path.join(tmpRoot, "state");
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, port: 0 });
+    try {
+      git(repoDir, ["init", "-b", "main"]);
+      git(repoDir, ["config", "user.name", "Test User"]);
+      git(repoDir, ["config", "user.email", "test@example.com"]);
+      git(repoDir, ["config", "commit.gpgsign", "false"]);
+      fs.writeFileSync(path.join(repoDir, "shared.ts"), "export const v = 'base';\n", "utf8");
+      git(repoDir, ["add", "shared.ts"]);
+      git(repoDir, ["commit", "-m", "init"]);
+
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "swm-http-merge",
+        title: "HTTP Concurrent Merge",
+        goal: "Test concurrent HTTP kill+merge serialization and conflict handoff",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "script",
+      });
+      await client.action("swm-http-merge", {
+        action: "add",
+        actor: "coordinator",
+        name: "coder",
+        profile: "script",
+        brief: "Parallel feature work",
+        workspace: "share",
+        n: 3,
+      });
+
+      const sw0 = await client.getSwarm("swm-http-merge");
+      const ws1 = sw0.members["coder-1"].workspacePath;
+      const ws2 = sw0.members["coder-2"].workspacePath;
+      const ws3 = sw0.members["coder-3"].workspacePath;
+
+      fs.writeFileSync(path.join(ws1, "shared.ts"), "export const v = 'c1';\n", "utf8");
+      fs.writeFileSync(path.join(ws1, "f1.ts"), "export const f1 = 1;\n", "utf8");
+      git(ws1, ["add", "shared.ts", "f1.ts"]);
+      git(ws1, ["commit", "-m", "c1"]);
+
+      fs.writeFileSync(path.join(ws2, "shared.ts"), "export const v = 'c2';\n", "utf8");
+      fs.writeFileSync(path.join(ws2, "f2.ts"), "export const f2 = 2;\n", "utf8");
+      git(ws2, ["add", "shared.ts", "f2.ts"]);
+      git(ws2, ["commit", "-m", "c2 conflict"]);
+
+      fs.writeFileSync(path.join(ws3, "f3.ts"), "export const f3 = 3;\n", "utf8");
+      git(ws3, ["add", "f3.ts"]);
+      git(ws3, ["commit", "-m", "c3"]);
+
+      const tryKill = (name: string) =>
+        client
+          .action("swm-http-merge", {
+            action: "kill",
+            actor: "coordinator",
+            name,
+            merge: true,
+          })
+          .then((res) => ({ name, ok: true as const, res }))
+          .catch((err) => ({ name, ok: false as const, err }));
+
+      // Launch concurrent HTTP merges for coder-1 (x2 duplicate race), coder-2 (conflict), and coder-3
+      const [r1a, r1b, r2, r3] = await Promise.all([
+        tryKill("coder-1"),
+        tryKill("coder-1"),
+        tryKill("coder-2"),
+        tryKill("coder-3"),
+      ]);
+
+      assert.equal(r1a.ok, true);
+      assert.equal(r1b.ok, true);
+      assert.equal(r3.ok, true);
+      // Exactly ONE of the two racing coder-1 kills must report killed: ["coder-1"]
+      const c1KilledLists = [
+        r1a.ok ? ((r1a.res.result?.killed as string[] | undefined) ?? []) : [],
+        r1b.ok ? ((r1b.res.result?.killed as string[] | undefined) ?? []) : [],
+      ];
+      assert.equal(
+        c1KilledLists.filter((list) => list.includes("coder-1")).length,
+        1,
+        `expected exactly one concurrent coder-1 kill to claim kill, got ${JSON.stringify(c1KilledLists)}`,
+      );
+
+      // coder-2 must fail with 409 MERGE_CONFLICT and post a handoff notice while staying alive
+      assert.equal(r2.ok, false);
+      if (!r2.ok) {
+        const err = r2.err as { code?: string; statusCode?: number };
+        assert.equal(err.statusCode, 409);
+        assert.equal(err.code, "MERGE_CONFLICT");
+      }
+
+      const swMid = await client.getSwarm("swm-http-merge");
+      assert.equal(swMid.members["coder-1"].state, "killed");
+      assert.equal(swMid.members["coder-3"].state, "killed");
+      assert.notEqual(swMid.members["coder-2"].state, "killed");
+      assert.ok(
+        swMid.board.some(
+          (p) => p.mentions.includes("coder-2") && p.body.includes("MERGE_CONFLICT"),
+        ),
+        "expected kernel to post MERGE_CONFLICT handoff waking @coder-2",
+      );
+      assert.equal(git(repoDir, ["status", "--porcelain"]), "");
+
+      // Rebase coder-2 onto main, resolve conflict, and merge cleanly via HTTP with verifyCommand
+      try {
+        git(ws2, ["rebase", "main"]);
+      } catch {
+        // expected conflict
+      }
+      fs.writeFileSync(path.join(ws2, "shared.ts"), "export const v = 'c1+c2';\n", "utf8");
+      git(ws2, ["add", "shared.ts"]);
+      execFileSync("git", ["-c", "core.editor=true", "rebase", "--continue"], {
+        cwd: ws2,
+        encoding: "utf8",
+        env: { ...process.env, GIT_EDITOR: "true" },
+      });
+
+      const finalRes = await client.action("swm-http-merge", {
+        action: "kill",
+        actor: "coordinator",
+        name: "coder-2",
+        merge: true,
+        verifyCommand: `"${process.execPath}" -e "const fs=require('node:fs'); if(!fs.readFileSync('shared.ts','utf8').includes('c1+c2')) process.exit(1);"`,
+      });
+      assert.equal(finalRes.ok, true);
+      assert.deepEqual(finalRes.result?.killed, ["coder-2"]);
+      assert.equal((await client.getSwarm("swm-http-merge")).members["coder-2"].state, "killed");
+      assert.equal(fs.existsSync(path.join(repoDir, "f1.ts")), true);
+      assert.equal(fs.existsSync(path.join(repoDir, "f2.ts")), true);
+      assert.equal(fs.existsSync(path.join(repoDir, "f3.ts")), true);
+      assert.equal(git(repoDir, ["status", "--porcelain"]), "");
+    } finally {
+      await server.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

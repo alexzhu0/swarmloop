@@ -8,7 +8,7 @@ import {
   isPostVisibleToMember,
   listReadyMembers,
 } from "./query.ts";
-import { EventSourcedStore, hashTurnToken } from "./store.ts";
+import { type EventSourcedStore, hashTurnToken } from "./store.ts";
 import {
   KernelDecisionError,
   type AddMemberProvisionedSpec,
@@ -1409,7 +1409,12 @@ export async function startKernelHttpServer(
                 },
                 { idempotencyKey },
               );
-              sendJson(res, 200, { ok: true, events, result: { ...teardown, killed: [exact.name] } });
+              const didKill = events.some((e) => e.type === "MemberKilled");
+              sendJson(res, 200, {
+                ok: true,
+                events,
+                result: { ...teardown, killed: didKill ? [exact.name] : [] },
+              });
               return;
             }
 
@@ -1435,15 +1440,19 @@ export async function startKernelHttpServer(
             const killedNames: string[] = [];
             const allEvents: LedgerEvent[] = [];
             for (const target of permitted) {
+              const latestTarget = store.getState().swarms[swarmId]?.members[target.name];
+              if (!latestTarget || latestTarget.state === "killed") {
+                continue;
+              }
               try {
                 teardowns[target.name] = await teardownWorkspaceAsync({
                   rootWorkspace: swarm.rootWorkspace,
-                  workspacePath: target.workspacePath,
-                  branchName: target.branchName,
-                  mode: target.workspaceMode,
+                  workspacePath: latestTarget.workspacePath,
+                  branchName: latestTarget.branchName,
+                  mode: latestTarget.workspaceMode,
                   merge,
                   discard,
-                  memberName: target.name,
+                  memberName: latestTarget.name,
                   verifyCommand,
                 });
               } catch (err) {
@@ -1451,7 +1460,7 @@ export async function startKernelHttpServer(
                   err instanceof WorkspaceError &&
                   (err.code === "MERGE_CONFLICT" || err.code === "MERGE_VERIFY_FAILED")
                 ) {
-                  postMergeGateHandoff(store, swarmId, target, auth.actor, err);
+                  postMergeGateHandoff(store, swarmId, latestTarget, auth.actor, err);
                   sendJson(res, 409, {
                     ok: false,
                     handoffPosted: true,
@@ -1471,7 +1480,7 @@ export async function startKernelHttpServer(
                   type: "KillMember",
                   swarmId,
                   actor: auth.actor,
-                  targetName: target.name,
+                  targetName: latestTarget.name,
                   reason:
                     reason ??
                     (merge
@@ -1480,10 +1489,12 @@ export async function startKernelHttpServer(
                         ? "discarded group workspace"
                         : "group teardown"),
                 },
-                { idempotencyKey: idempotencyKey ? `${idempotencyKey}:${target.name}` : undefined },
+                { idempotencyKey: idempotencyKey ? `${idempotencyKey}:${latestTarget.name}` : undefined },
               );
               allEvents.push(...killEvs);
-              killedNames.push(target.name);
+              if (killEvs.some((e) => e.type === "MemberKilled")) {
+                killedNames.push(latestTarget.name);
+              }
             }
 
             sendJson(res, 200, {

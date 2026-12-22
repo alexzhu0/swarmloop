@@ -233,35 +233,40 @@ export function resolveGitWorktreeWritePaths(
   if (gitCommonDir) {
     allowSubpaths.push(path.join(gitCommonDir, "objects"));
     const reftableDir = path.join(gitCommonDir, "reftable");
-    if (isExistingDirectory(reftableDir)) {
+    const hasReftable = isExistingDirectory(reftableDir);
+    if (hasReftable) {
       allowSubpaths.push(reftableDir);
     }
 
-    const normalizedBranch = branchName?.replace(/^refs\/heads\//, "").trim();
-    if (normalizedBranch) {
-      const refFile = path.join(gitCommonDir, "refs", "heads", normalizedBranch);
-      const logFile = path.join(gitCommonDir, "logs", "refs", "heads", normalizedBranch);
-      if (fs.existsSync(path.dirname(refFile))) {
-        allowLiterals.push(refFile, `${refFile}.lock`);
-      } else if (normalizedBranch.includes("/")) {
-        allowSubpaths.push(path.join(gitCommonDir, "refs", "heads", normalizedBranch.split("/")[0]));
+    const refsHeadsDir = path.join(gitCommonDir, "refs", "heads");
+    const hasFilesRefsBackend = isExistingDirectory(refsHeadsDir) || !hasReftable;
+    if (hasFilesRefsBackend) {
+      const normalizedBranch = branchName?.replace(/^refs\/heads\//, "").trim();
+      if (normalizedBranch) {
+        const refFile = path.join(gitCommonDir, "refs", "heads", normalizedBranch);
+        const logFile = path.join(gitCommonDir, "logs", "refs", "heads", normalizedBranch);
+        if (fs.existsSync(path.dirname(refFile))) {
+          allowLiterals.push(refFile, `${refFile}.lock`);
+        } else if (normalizedBranch.includes("/")) {
+          allowSubpaths.push(path.join(gitCommonDir, "refs", "heads", normalizedBranch.split("/")[0]));
+        } else {
+          allowLiterals.push(refFile, `${refFile}.lock`);
+        }
+        if (fs.existsSync(path.dirname(logFile))) {
+          allowLiterals.push(logFile, `${logFile}.lock`);
+        } else if (normalizedBranch.includes("/")) {
+          allowSubpaths.push(path.join(gitCommonDir, "logs", "refs", "heads", normalizedBranch.split("/")[0]));
+        } else {
+          allowLiterals.push(logFile, `${logFile}.lock`);
+        }
       } else {
-        allowLiterals.push(refFile, `${refFile}.lock`);
+        allowSubpaths.push(path.join(gitCommonDir, "refs", "heads", "swarm"));
+        allowSubpaths.push(path.join(gitCommonDir, "logs", "refs", "heads", "swarm"));
       }
-      if (fs.existsSync(path.dirname(logFile))) {
-        allowLiterals.push(logFile, `${logFile}.lock`);
-      } else if (normalizedBranch.includes("/")) {
-        allowSubpaths.push(path.join(gitCommonDir, "logs", "refs", "heads", normalizedBranch.split("/")[0]));
-      } else {
-        allowLiterals.push(logFile, `${logFile}.lock`);
-      }
-    } else {
-      allowSubpaths.push(path.join(gitCommonDir, "refs", "heads", "swarm"));
-      allowSubpaths.push(path.join(gitCommonDir, "logs", "refs", "heads", "swarm"));
-    }
 
-    allowLiterals.push(path.join(gitCommonDir, "packed-refs"));
-    allowLiterals.push(path.join(gitCommonDir, "packed-refs.lock"));
+      allowLiterals.push(path.join(gitCommonDir, "packed-refs"));
+      allowLiterals.push(path.join(gitCommonDir, "packed-refs.lock"));
+    }
   }
 
   return {
@@ -390,39 +395,44 @@ export function buildLinuxBwrapArgs(
       if (gitPaths.gitCommonDir) {
         addExistingBind(path.join(gitPaths.gitCommonDir, "objects"));
         const reftableDir = path.join(gitPaths.gitCommonDir, "reftable");
-        if (isExistingDirectory(reftableDir)) {
+        const hasReftable = isExistingDirectory(reftableDir);
+        if (hasReftable) {
           addExistingBind(reftableDir);
         }
         const refsHeadsDir = path.join(gitPaths.gitCommonDir, "refs", "heads");
         const logsHeadsDir = path.join(gitPaths.gitCommonDir, "logs", "refs", "heads");
         const normalizedBranch = config.branchName?.replace(/^refs\/heads\//, "").trim();
 
-        if (normalizedBranch) {
-          const refParent = path.dirname(path.join(refsHeadsDir, normalizedBranch));
-          if (isStrictlyInside(refParent, refsHeadsDir) && fs.existsSync(refParent)) {
-            addExistingBind(refParent);
+        // Only bind files-backend ref/log directories when refs/heads is a real directory
+        // (in Git reftable repos, .git/refs/heads is a sentinel regular file that must stay read-only).
+        if (isExistingDirectory(refsHeadsDir)) {
+          if (normalizedBranch) {
+            const refParent = path.dirname(path.join(refsHeadsDir, normalizedBranch));
+            if (isStrictlyInside(refParent, refsHeadsDir) && isExistingDirectory(refParent)) {
+              addExistingBind(refParent);
+            } else {
+              addExistingBind(refsHeadsDir);
+            }
+            const logParent = path.dirname(path.join(logsHeadsDir, normalizedBranch));
+            if (isStrictlyInside(logParent, logsHeadsDir) && isExistingDirectory(logParent)) {
+              addExistingBind(logParent);
+            } else if (isExistingDirectory(logsHeadsDir)) {
+              addExistingBind(logsHeadsDir);
+            } else if (isExistingDirectory(path.join(gitPaths.gitCommonDir, "logs"))) {
+              addExistingBind(path.join(gitPaths.gitCommonDir, "logs"));
+            }
           } else {
-            addExistingBind(refsHeadsDir);
+            const swarmRefsDir = path.join(refsHeadsDir, "swarm");
+            const swarmLogsDir = path.join(logsHeadsDir, "swarm");
+            addExistingBind(isExistingDirectory(swarmRefsDir) ? swarmRefsDir : refsHeadsDir);
+            if (isExistingDirectory(swarmLogsDir)) {
+              addExistingBind(swarmLogsDir);
+            } else if (isExistingDirectory(logsHeadsDir)) {
+              addExistingBind(logsHeadsDir);
+            } else if (isExistingDirectory(path.join(gitPaths.gitCommonDir, "logs"))) {
+              addExistingBind(path.join(gitPaths.gitCommonDir, "logs"));
+            }
           }
-          const logParent = path.dirname(path.join(logsHeadsDir, normalizedBranch));
-          if (isStrictlyInside(logParent, logsHeadsDir) && fs.existsSync(logParent)) {
-            addExistingBind(logParent);
-          } else if (fs.existsSync(logsHeadsDir)) {
-            addExistingBind(logsHeadsDir);
-          } else {
-            addExistingBind(path.join(gitPaths.gitCommonDir, "logs"));
-          }
-        } else {
-          const swarmRefsDir = path.join(refsHeadsDir, "swarm");
-          const swarmLogsDir = path.join(logsHeadsDir, "swarm");
-          addExistingBind(fs.existsSync(swarmRefsDir) ? swarmRefsDir : refsHeadsDir);
-          addExistingBind(
-            fs.existsSync(swarmLogsDir)
-              ? swarmLogsDir
-              : fs.existsSync(logsHeadsDir)
-                ? logsHeadsDir
-                : path.join(gitPaths.gitCommonDir, "logs"),
-          );
         }
       }
 
