@@ -71,6 +71,7 @@ export interface SwarmReceiptAdd {
   brief: string;
   workspace?: WorkspaceMode;
   fork?: string;
+  owns?: string[];
   n?: number;
   tasks?: string[];
 }
@@ -94,6 +95,7 @@ export interface SwarmReceiptKill {
   merge?: boolean;
   discard?: boolean;
   reason?: string;
+  verifyCommand?: string;
 }
 
 export interface ParsedReceiptOps {
@@ -126,6 +128,7 @@ export function validateReceiptOps(raw: unknown): ParsedReceiptOps {
         brief: requireString(item, "brief"),
         workspace: parseWorkspaceMode(item.workspace),
         fork: optionalString(item, "fork"),
+        owns: optionalStringArray(item, "owns"),
         n: optionalPositiveInt(item, "n"),
         tasks: optionalStringArray(item, "tasks"),
       };
@@ -154,6 +157,7 @@ export function validateReceiptOps(raw: unknown): ParsedReceiptOps {
         merge: optionalBoolean(item, "merge"),
         discard: optionalBoolean(item, "discard"),
         reason: optionalString(item, "reason"),
+        verifyCommand: optionalString(item, "verifyCommand"),
       };
     });
   }

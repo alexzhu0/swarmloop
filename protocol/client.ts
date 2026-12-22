@@ -1,5 +1,14 @@
 import http from "node:http";
-import type { BoardPost, StoreState, SwarmState, WorkspaceMode } from "../kernel/types.ts";
+import type {
+  BoardPost,
+  HandoffMode,
+  SessionRef,
+  StoreState,
+  SwarmState,
+  TokenUsage,
+  TurnErrorKind,
+  WorkspaceMode,
+} from "../kernel/types.ts";
 
 export interface SwarmClientOptions {
   apiUrl: string;
@@ -24,7 +33,31 @@ export interface ActionResponse {
   ok: boolean;
   events?: unknown[];
   result?: Record<string, unknown>;
-  error?: { code: string; message: string };
+  handoffPosted?: boolean;
+  error?: { code: string; message: string; details?: Record<string, unknown> };
+}
+
+export interface ClaimedJob {
+  jobId: string;
+  turnId: string;
+  swarmId: string;
+  memberName: string;
+  profile: string;
+  model?: string;
+  workspaceMode: WorkspaceMode;
+  workspacePath: string;
+  branchName?: string;
+  owns?: string[];
+  turnToken: string;
+  leaseExpiresAtMs: number;
+  handoffMode: HandoffMode;
+  triggerPostSeqs: number[];
+  unreadPosts: BoardPost[];
+}
+
+export interface ClaimJobResponse {
+  ok: boolean;
+  job: ClaimedJob | null;
 }
 
 export class SwarmHttpClient {
@@ -157,9 +190,54 @@ export class SwarmHttpClient {
     rootWorkspace: string;
     coordinatorProfile?: string;
     coordinatorModel?: string;
+    verifyCommand?: string;
     initialMessage?: string;
   }): Promise<{ swarmId: string; swarm: SwarmState }> {
     return this.request("POST", "/v1/swarms", input);
+  }
+
+  claimJob(input?: {
+    workerId?: string;
+    swarmId?: string;
+    memberName?: string;
+    profiles?: string[];
+    leaseMs?: number;
+    sameProfileForkSupported?: boolean;
+  }): Promise<ClaimJobResponse> {
+    return this.request("POST", "/v1/jobs/claim", input ?? {});
+  }
+
+  heartbeatJob(
+    jobId: string,
+    input?: { workerId?: string; leaseMs?: number },
+  ): Promise<{ ok: boolean; jobId: string; leaseExpiresAtMs: number }> {
+    return this.request("POST", `/v1/jobs/${encodeURIComponent(jobId)}/heartbeat`, input ?? {});
+  }
+
+  completeJob(
+    jobId: string,
+    input?: {
+      workerId?: string;
+      summary?: string;
+      sessionRef?: SessionRef | null;
+      usage?: TokenUsage;
+    },
+  ): Promise<{ ok: boolean; events: unknown[] }> {
+    return this.request("POST", `/v1/jobs/${encodeURIComponent(jobId)}/complete`, input ?? {});
+  }
+
+  failJob(
+    jobId: string,
+    input: {
+      workerId?: string;
+      error: string;
+      errorKind?: TurnErrorKind;
+      rewindCursor?: boolean;
+      limitedUntilMs?: number;
+      resetState?: "waiting" | "stopped";
+    },
+  ): Promise<{ ok: boolean; events: unknown[] }> {
+    return this.request("POST", `/v1/jobs/${encodeURIComponent(jobId)}/fail`, input);
   }
 
   action(
@@ -175,6 +253,7 @@ export class SwarmHttpClient {
           workspace?: WorkspaceMode;
           fork?: string;
           channels?: string[];
+          owns?: string[];
           n?: number;
           tasks?: string[];
         }
@@ -200,6 +279,7 @@ export class SwarmHttpClient {
           merge?: boolean;
           discard?: boolean;
           reason?: string;
+          verifyCommand?: string;
         }
       | {
           action: "title";

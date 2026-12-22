@@ -54,7 +54,7 @@ function canActorKillTarget(actor: string, target: MemberState): boolean {
 }
 
 function assertActorCanManageTarget(swarm: SwarmState, actor: string, target: MemberState): void {
-  if (actor === "human" || actor === "coordinator") return;
+  if (actor === "human" || actor === "coordinator" || actor === "kernel") return;
   if (target.name === actor) return;
   if (target.parentName === actor) return;
   throw new KernelDecisionError(
@@ -186,6 +186,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           rootWorkspace: command.rootWorkspace,
           coordinatorProfile: command.coordinatorProfile,
           coordinatorModel: command.coordinatorModel,
+          verifyCommand: command.verifyCommand?.trim() || undefined,
           limits,
         }),
       );
@@ -322,6 +323,11 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           );
         }
         const boardOffsetBeforeBrief = swarm.board.length + pendingBoardPosts;
+        const memberOwnsRaw = spec.owns ?? command.owns;
+        const memberOwns =
+          memberOwnsRaw && memberOwnsRaw.length > 0
+            ? memberOwnsRaw.map((g) => g.trim()).filter(Boolean)
+            : undefined;
         const member: MemberState = {
           name: spec.name,
           role: "worker",
@@ -335,6 +341,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           taskSlice: spec.taskSlice,
           forkFrom: command.forkFrom,
           channels: resolvedChannels.slice(),
+          owns: memberOwns && memberOwns.length > 0 ? memberOwns : undefined,
           state: "waiting",
           boardCursor: boardOffsetBeforeBrief,
           activeTurnId: null,
@@ -845,7 +852,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
         return [];
       }
 
-      const ready = listReadyMembers(swarm);
+      const ready = listReadyMembers(swarm, meta.nowMs);
       if (ready.length === 0) return [];
 
       const memberName = command.memberName
@@ -928,6 +935,11 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
         Boolean(command.sameProfileForkSupported),
       );
 
+      const leaseMs =
+        typeof command.leaseMs === "number" && Number.isFinite(command.leaseMs) && command.leaseMs > 0
+          ? Math.floor(command.leaseMs)
+          : undefined;
+
       return [
         make("TurnClaimed", {
           turn: {
@@ -944,6 +956,9 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
             startedAtMs: meta.nowMs,
             turnTokenHash: command.turnTokenHash,
             handoffMode,
+            leaseExpiresAtMs: leaseMs !== undefined ? meta.nowMs + leaseMs : undefined,
+            lastHeartbeatAtMs: leaseMs !== undefined ? meta.nowMs : undefined,
+            workerId: command.workerId,
           },
         }),
       ];
@@ -984,10 +999,78 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           turnId: command.turnId,
           memberName: command.memberName,
           error: command.error,
+          errorKind: command.errorKind,
           resetState: command.resetState ?? "waiting",
           rewindCursor: command.rewindCursor,
+          limitedUntilMs: command.limitedUntilMs,
         }),
       ];
+    }
+
+    case "HeartbeatTurn": {
+      const swarm = getSwarmOrThrow(state, command.swarmId);
+      const turn = swarm.turns[command.turnId];
+      if (!turn) {
+        throw new KernelDecisionError("TURN_NOT_FOUND", `Turn '${command.turnId}' does not exist.`);
+      }
+      if (turn.status !== "claimed") {
+        throw new KernelDecisionError(
+          "TURN_NOT_ACTIVE",
+          `Turn '${command.turnId}' is '${turn.status}' and cannot be heartbeated.`,
+        );
+      }
+      if (turn.memberName !== command.memberName) {
+        throw new KernelDecisionError(
+          "FORBIDDEN_ACTION",
+          `Turn '${command.turnId}' belongs to '${turn.memberName}', not '${command.memberName}'.`,
+        );
+      }
+      if (turn.workerId && command.workerId && turn.workerId !== command.workerId) {
+        throw new KernelDecisionError(
+          "FORBIDDEN_ACTION",
+          `Turn '${command.turnId}' lease is owned by worker '${turn.workerId}', not '${command.workerId}'.`,
+        );
+      }
+      if (!Number.isFinite(command.leaseMs) || command.leaseMs <= 0) {
+        throw new KernelDecisionError("INVALID_INPUT", "Field 'leaseMs' must be a positive number.");
+      }
+      return [
+        make("TurnHeartbeat", {
+          turnId: turn.turnId,
+          memberName: turn.memberName,
+          leaseExpiresAtMs: meta.nowMs + Math.floor(command.leaseMs),
+          workerId: command.workerId ?? turn.workerId,
+        }),
+      ];
+    }
+
+    case "ExpireStaleLeases": {
+      const swarm = getSwarmOrThrow(state, command.swarmId);
+      const expiredTurns = Object.values(swarm.turns)
+        .filter(
+          (t) =>
+            t.status === "claimed" &&
+            t.leaseExpiresAtMs !== undefined &&
+            meta.nowMs >= t.leaseExpiresAtMs,
+        )
+        .sort((a, b) => a.startedAtMs - b.startedAtMs || a.turnId.localeCompare(b.turnId));
+
+      if (expiredTurns.length === 0) return [];
+
+      const events: LedgerEvent[] = [];
+      for (const turn of expiredTurns) {
+        events.push(
+          make("TurnFailed", {
+            turnId: turn.turnId,
+            memberName: turn.memberName,
+            error: "lease_expired",
+            errorKind: "timeout",
+            resetState: "waiting",
+            rewindCursor: true,
+          }),
+        );
+      }
+      return events;
     }
 
     case "CheckQuiescenceStall": {
@@ -1003,7 +1086,13 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       const anyOpenCard = Object.values(swarm.cards).some((c) => c.status === "open");
       if (anyOpenCard) return [];
 
-      if (listReadyMembers(swarm).length > 0) return [];
+      if (listReadyMembers(swarm, meta.nowMs).length > 0) return [];
+      const anyCoolingDownWithMentions = members.some((m) => {
+        if (m.state === "killed") return false;
+        if (m.limitedUntilMs === undefined || m.limitedUntilMs <= meta.nowMs) return false;
+        return getMemberUnreadPosts(swarm, m.name).some((p) => p.mentions.includes(m.name));
+      });
+      if (anyCoolingDownWithMentions) return [];
       if (meta.nowMs - swarm.lastActivityAtMs < swarm.limits.stallGraceMs) return [];
 
       const latestSeq = swarm.board.length;

@@ -41,6 +41,12 @@ export type CircuitBreakerReason =
   | "pair_ping_pong"
   | "max_total_turns";
 
+export type TurnErrorKind =
+  | "rate_limit"
+  | "quota_exhausted"
+  | "timeout"
+  | "fatal_crash";
+
 export interface SessionRef {
   profile: string;
   sessionId: string;
@@ -77,10 +83,13 @@ export interface MemberState {
   taskSlice?: string;
   forkFrom?: string;
   channels: string[];
+  owns?: string[];
   state: MemberLifecycle;
   boardCursor: number;
   activeTurnId: string | null;
   sessionRef: SessionRef | null;
+  limitedUntilMs?: number;
+  consecutiveFailures?: number;
   createdAtMs: number;
   turnCount: number;
   usage: TokenUsage;
@@ -149,8 +158,12 @@ export interface TurnRecord {
   turnTokenHash: string;
   summary?: string;
   error?: string;
+  errorKind?: TurnErrorKind;
   handoffMode: HandoffMode;
   usage?: TokenUsage;
+  leaseExpiresAtMs?: number;
+  lastHeartbeatAtMs?: number;
+  workerId?: string;
 }
 
 export interface SwarmLimits {
@@ -172,6 +185,7 @@ export interface SwarmState {
   title: string;
   goal: string;
   rootWorkspace: string;
+  verifyCommand?: string;
   status: SwarmStatus;
   pauseReason?: string;
   createdAtMs: number;
@@ -216,6 +230,7 @@ export type LedgerEvent =
         rootWorkspace: string;
         coordinatorProfile: string;
         coordinatorModel?: string;
+        verifyCommand?: string;
         limits: SwarmLimits;
       };
     })
@@ -280,8 +295,19 @@ export type LedgerEvent =
         turnId: string;
         memberName: string;
         error: string;
+        errorKind?: TurnErrorKind;
         resetState: "waiting" | "stopped";
         rewindCursor?: boolean;
+        limitedUntilMs?: number;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "TurnHeartbeat";
+      payload: {
+        turnId: string;
+        memberName: string;
+        leaseExpiresAtMs: number;
+        workerId?: string;
       };
     })
   | (LedgerEventBase & {
@@ -348,6 +374,7 @@ export interface AddMemberProvisionedSpec {
   workspacePath: string;
   branchName?: string;
   taskSlice?: string;
+  owns?: string[];
 }
 
 export type KernelCommand =
@@ -359,6 +386,7 @@ export type KernelCommand =
       rootWorkspace: string;
       coordinatorProfile: string;
       coordinatorModel?: string;
+      verifyCommand?: string;
       limits?: Partial<SwarmLimits>;
       initialMessage?: string;
     }
@@ -380,6 +408,7 @@ export type KernelCommand =
       workspaceMode: WorkspaceMode;
       forkFrom?: string;
       channels?: string[];
+      owns?: string[];
       n?: number;
       tasks?: string[];
       provisioned?: AddMemberProvisionedSpec[];
@@ -443,6 +472,8 @@ export type KernelCommand =
       memberName?: string;
       turnTokenHash: string;
       sameProfileForkSupported?: boolean;
+      leaseMs?: number;
+      workerId?: string;
     }
   | {
       type: "CompleteTurn";
@@ -459,8 +490,22 @@ export type KernelCommand =
       turnId: string;
       memberName: string;
       error: string;
+      errorKind?: TurnErrorKind;
       resetState?: "waiting" | "stopped";
       rewindCursor?: boolean;
+      limitedUntilMs?: number;
+    }
+  | {
+      type: "HeartbeatTurn";
+      swarmId: string;
+      turnId: string;
+      memberName: string;
+      leaseMs: number;
+      workerId?: string;
+    }
+  | {
+      type: "ExpireStaleLeases";
+      swarmId: string;
     }
   | {
       type: "CheckQuiescenceStall";

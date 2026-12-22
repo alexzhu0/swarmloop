@@ -23,6 +23,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         title: p.title,
         goal: p.goal,
         rootWorkspace: p.rootWorkspace,
+        verifyCommand: p.verifyCommand,
         status: "active",
         createdAtMs: event.timestampMs,
         updatedAtMs: event.timestampMs,
@@ -83,6 +84,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
       swarm.members[event.payload.member.name] = {
         ...event.payload.member,
         channels: event.payload.member.channels.slice(),
+        owns: event.payload.member.owns?.slice(),
         usage: { ...event.payload.member.usage },
       };
       swarm.updatedAtMs = event.timestampMs;
@@ -105,6 +107,8 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         profile: event.payload.profile,
         model: event.payload.model,
         sessionRef: profileChanged ? null : member.sessionRef,
+        limitedUntilMs: undefined,
+        consecutiveFailures: 0,
       };
       swarm.updatedAtMs = event.timestampMs;
       nextSwarms[event.swarmId] = swarm;
@@ -117,10 +121,24 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
       const member = prev.members[event.payload.memberName];
       if (!member) break;
       const swarm = cloneSwarm(prev);
+      if (member.activeTurnId && swarm.turns[member.activeTurnId]?.status === "claimed") {
+        swarm.turns[member.activeTurnId] = {
+          ...swarm.turns[member.activeTurnId],
+          status: "failed",
+          finishedAtMs: event.timestampMs,
+          error: "member_killed",
+        };
+      }
+      for (const [cardId, card] of Object.entries(swarm.cards)) {
+        if (card.status === "open" && card.kind === "agent_ask" && card.memberName === member.name) {
+          swarm.cards[cardId] = { ...card, status: "cancelled" };
+        }
+      }
       swarm.members[member.name] = {
         ...member,
         state: "killed",
         activeTurnId: null,
+        limitedUntilMs: undefined,
       };
       swarm.updatedAtMs = event.timestampMs;
       nextSwarms[event.swarmId] = swarm;
@@ -157,6 +175,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         activeTurnId: turn.turnId,
         boardCursor: turn.boardCursorEnd,
         previousProfile: undefined,
+        limitedUntilMs: undefined,
       };
       swarm.updatedAtMs = event.timestampMs;
       swarm.lastActivityAtMs = event.timestampMs;
@@ -187,6 +206,8 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         state: nextState,
         activeTurnId: null,
         sessionRef: p.sessionRef !== undefined ? p.sessionRef : member.sessionRef,
+        limitedUntilMs: undefined,
+        consecutiveFailures: 0,
         turnCount: member.turnCount + 1,
         usage: {
           inputTokens: member.usage.inputTokens + addIn,
@@ -216,6 +237,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         status: "failed",
         finishedAtMs: event.timestampMs,
         error: p.error,
+        errorKind: p.errorKind,
       };
       const nextState = member.state === "killed" ? "killed" : p.resetState;
       swarm.members[member.name] = {
@@ -223,6 +245,27 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         state: nextState,
         activeTurnId: null,
         boardCursor: p.rewindCursor ? turn.boardCursorStart : member.boardCursor,
+        limitedUntilMs: p.limitedUntilMs,
+        consecutiveFailures: (member.consecutiveFailures ?? 0) + 1,
+      };
+      swarm.updatedAtMs = event.timestampMs;
+      swarm.lastActivityAtMs = event.timestampMs;
+      nextSwarms[event.swarmId] = swarm;
+      break;
+    }
+
+    case "TurnHeartbeat": {
+      const prev = state.swarms[event.swarmId];
+      if (!prev) break;
+      const p = event.payload;
+      const turn = prev.turns[p.turnId];
+      if (!turn) break;
+      const swarm = cloneSwarm(prev);
+      swarm.turns[p.turnId] = {
+        ...turn,
+        leaseExpiresAtMs: p.leaseExpiresAtMs,
+        lastHeartbeatAtMs: event.timestampMs,
+        workerId: p.workerId ?? turn.workerId,
       };
       swarm.updatedAtMs = event.timestampMs;
       swarm.lastActivityAtMs = event.timestampMs;

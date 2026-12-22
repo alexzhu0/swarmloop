@@ -1,7 +1,7 @@
 import {
   buildTurnEnv,
+  formatSpawnFailure,
   spawnProcess,
-  tailText,
   type AgentAdapter,
   type AgentTurnInput,
   type AgentTurnOutput,
@@ -73,13 +73,18 @@ export const claudeAdapter: AgentAdapter = {
       cwd: input.cwd,
       env: buildTurnEnv(input),
       timeoutMs: typeof input.profile.config?.timeoutMs === "number" ? input.profile.config.timeoutMs : 600_000,
+      inactivityTimeoutMs:
+        typeof input.profile.config?.inactivityTimeoutMs === "number"
+          ? input.profile.config.inactivityTimeoutMs
+          : undefined,
       signal: input.signal,
     });
 
-    if (res.code !== 0) {
+    if (res.code !== 0 || res.timedOut) {
+      const failure = formatSpawnFailure("claude", res);
       return {
         text: res.stdout,
-        error: `claude exited with code ${String(res.code)}: ${tailText(res.stderr || res.stdout)}`,
+        ...failure,
       };
     }
 

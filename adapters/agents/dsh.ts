@@ -1,5 +1,7 @@
 import {
   buildTurnEnv,
+  classifyDriverError,
+  formatSpawnFailure,
   resolveToolProgram,
   spawnProcess,
   tailText,
@@ -169,11 +171,13 @@ export function parseDshJsonlOutput(
 
     if (reason?.kind === "completed") {
       if (code !== 0) {
+        const error = `dsh exited with code ${String(code)}: ${tailText(stderr || stdout)}`;
         return {
           text: finalText,
           sessionRef,
           usage,
-          error: `dsh exited with code ${String(code)}: ${tailText(stderr || stdout)}`,
+          error,
+          ...classifyDriverError({ error, stderr, stdout }),
         };
       }
       if (finalText.trim().length > 0) {
@@ -188,6 +192,7 @@ export function parseDshJsonlOutput(
         sessionRef,
         usage,
         error: "dsh completed with empty final text",
+        errorKind: "fatal_crash",
       };
     }
 
@@ -206,24 +211,29 @@ export function parseDshJsonlOutput(
       sessionRef,
       usage,
       error: detail,
+      ...classifyDriverError({ error: detail, stderr, stdout }),
     };
   }
 
   if (errorEventMessage) {
+    const error = `dsh error: ${errorEventMessage}`;
     return {
       text: lastText,
       sessionRef,
       usage,
-      error: `dsh error: ${errorEventMessage}`,
+      error,
+      ...classifyDriverError({ error, stderr, stdout }),
     };
   }
 
   if (code !== 0) {
+    const error = `dsh exited with code ${String(code)}: ${tailText(stderr || stdout)}`;
     return {
       text: lastText || stdout,
       sessionRef,
       usage,
-      error: `dsh exited with code ${String(code)}: ${tailText(stderr || stdout)}`,
+      error,
+      ...classifyDriverError({ error, stderr, stdout }),
     };
   }
 
@@ -234,6 +244,7 @@ export function parseDshJsonlOutput(
       sessionRef,
       usage,
       error: "dsh exited without final output",
+      errorKind: "fatal_crash",
     };
   }
 
@@ -259,8 +270,20 @@ export const dshAdapter: AgentAdapter = {
         typeof input.profile.config?.timeoutMs === "number"
           ? input.profile.config.timeoutMs
           : 600_000,
+      inactivityTimeoutMs:
+        typeof input.profile.config?.inactivityTimeoutMs === "number"
+          ? input.profile.config.inactivityTimeoutMs
+          : undefined,
       signal: input.signal,
     });
+
+    if (res.timedOut) {
+      const failure = formatSpawnFailure("dsh", res);
+      return {
+        text: res.stdout,
+        ...failure,
+      };
+    }
 
     return parseDshJsonlOutput(res.stdout, res.code, res.stderr, input.profile.id);
   },

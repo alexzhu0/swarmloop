@@ -1,15 +1,17 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { WorkspaceMode } from "../kernel/types.ts";
 
 export class WorkspaceError extends Error {
   readonly code: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
     super(message);
     this.name = "WorkspaceError";
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -34,6 +36,73 @@ export interface WorkspaceLandingStatus {
   unmergedCommits: string[];
   diffStat: string;
   diffPreview: string;
+}
+
+export interface WorkspaceChangedFiles {
+  committedFiles: string[];
+  dirtyFiles: string[];
+  allChangedFiles: string[];
+}
+
+function parsePorcelainFilePath(line: string): string {
+  // Porcelain v1 lines are "XY path" or "XY old -> new"
+  const rawPath = line.length > 3 ? line.slice(3).trim() : line.trim();
+  const arrowIdx = rawPath.indexOf(" -> ");
+  const target = arrowIdx !== -1 ? rawPath.slice(arrowIdx + 4).trim() : rawPath;
+  if (target.startsWith('"') && target.endsWith('"') && target.length >= 2) {
+    return target.slice(1, -1);
+  }
+  return target;
+}
+
+export function getWorkspaceChangedFiles(params: {
+  rootWorkspace: string;
+  workspacePath: string;
+  branchName?: string;
+  mode: WorkspaceMode;
+}): WorkspaceChangedFiles {
+  if (!fs.existsSync(params.workspacePath)) {
+    return { committedFiles: [], dirtyFiles: [], allChangedFiles: [] };
+  }
+  const wsReal = resolveRealPath(params.workspacePath);
+  if (!isGitRepoWithCommit(wsReal)) {
+    return { committedFiles: [], dirtyFiles: [], allChangedFiles: [] };
+  }
+
+  let dirtyFiles: string[] = [];
+  try {
+    const statusOut = runGit(wsReal, ["status", "--porcelain"]);
+    dirtyFiles = statusOut
+      ? statusOut
+          .split(/\r?\n/)
+          .filter((line) => line.trim().length > 0)
+          .map(parsePorcelainFilePath)
+          .filter(Boolean)
+      : [];
+  } catch {
+    dirtyFiles = [];
+  }
+
+  let committedFiles: string[] = [];
+  try {
+    if (params.mode === "share" && params.branchName) {
+      const rootReal = resolveRealPath(params.rootWorkspace);
+      const out = runGit(rootReal, ["diff", "--name-only", `HEAD...${params.branchName}`]);
+      committedFiles = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+    } else if (params.mode === "branch") {
+      const out = runGit(wsReal, ["diff", "--name-only", "origin/HEAD...HEAD"]);
+      committedFiles = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+    }
+  } catch {
+    committedFiles = [];
+  }
+
+  const allSet = new Set<string>([...committedFiles, ...dirtyFiles]);
+  return {
+    committedFiles: Array.from(new Set(committedFiles)).sort(),
+    dirtyFiles: Array.from(new Set(dirtyFiles)).sort(),
+    allChangedFiles: Array.from(allSet).sort(),
+  };
 }
 
 function runGit(cwd: string, args: string[]): string {
@@ -196,7 +265,9 @@ export function teardownWorkspace(params: {
   merge?: boolean;
   discard?: boolean;
   memberName: string;
-}): { merged: boolean; commitsMerged: number } {
+  verifyCommand?: string;
+  verifyTimeoutMs?: number;
+}): { merged: boolean; commitsMerged: number; verified?: boolean } {
   if (params.mode === "inherit") {
     return { merged: false, commitsMerged: 0 };
   }
@@ -213,6 +284,7 @@ export function teardownWorkspace(params: {
       throw new WorkspaceError(
         "WORKSPACE_DIRTY",
         `Cannot merge worker '${params.memberName}': uncommitted files remain (${status.modifiedFiles.join(", ")}). Commit or discard them first.`,
+        { modifiedFiles: status.modifiedFiles, memberName: params.memberName },
       );
     }
     const rootStatus = runGit(rootReal, ["status", "--porcelain"]);
@@ -222,20 +294,113 @@ export function teardownWorkspace(params: {
         `Cannot merge into root workspace '${rootReal}' because it has uncommitted changes.`,
       );
     }
+    const verifyCommand = params.verifyCommand?.trim() || undefined;
     if (status.unmergedCommits.length > 0 && params.branchName) {
+      const prevHead = runGit(rootReal, ["rev-parse", "HEAD"]);
       if (params.mode === "branch") {
         runGit(rootReal, ["fetch", wsReal, `${params.branchName}:${params.branchName}`]);
       }
-      runGit(rootReal, [
-        "merge",
-        "--no-ff",
-        "-m",
-        `Merge swarm worker ${params.memberName} (${params.branchName})`,
-        params.branchName,
-      ]);
+
+      try {
+        runGit(rootReal, [
+          "merge",
+          "--no-ff",
+          "-m",
+          `Merge swarm worker ${params.memberName} (${params.branchName})`,
+          params.branchName,
+        ]);
+      } catch (mergeErr) {
+        let conflictedFiles: string[] = [];
+        try {
+          const uOut = runGit(rootReal, ["diff", "--name-only", "--diff-filter=U"]);
+          conflictedFiles = uOut ? uOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+        } catch {
+          conflictedFiles = [];
+        }
+        try {
+          runGit(rootReal, ["merge", "--abort"]);
+        } catch {
+          try {
+            runGit(rootReal, ["reset", "--hard", prevHead]);
+          } catch {
+            // best effort
+          }
+        }
+        if (params.mode === "branch") {
+          try {
+            runGit(rootReal, ["branch", "-D", params.branchName]);
+          } catch {
+            // ignore
+          }
+        }
+        const conflictSummary =
+          conflictedFiles.length > 0
+            ? conflictedFiles.join(", ")
+            : mergeErr instanceof Error
+              ? mergeErr.message
+              : String(mergeErr);
+        throw new WorkspaceError(
+          "MERGE_CONFLICT",
+          `Merge conflict landing '${params.memberName}' (${params.branchName}) into root workspace: ${conflictSummary}. Root workspace was cleanly aborted.`,
+          {
+            conflictedFiles,
+            branchName: params.branchName,
+            memberName: params.memberName,
+            prevHead,
+          },
+        );
+      }
+
+      if (verifyCommand) {
+        const timeout = params.verifyTimeoutMs ?? 120_000;
+        const shellCmd = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+        const shellArgs = process.platform === "win32" ? ["/c", verifyCommand] : ["-c", verifyCommand];
+        const check = spawnSync(shellCmd, shellArgs, {
+          cwd: rootReal,
+          encoding: "utf8",
+          timeout,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        if (check.error || check.status !== 0) {
+          try {
+            runGit(rootReal, ["reset", "--hard", prevHead]);
+          } catch {
+            // best effort rollback
+          }
+          if (params.mode === "branch") {
+            try {
+              runGit(rootReal, ["branch", "-D", params.branchName]);
+            } catch {
+              // ignore
+            }
+          }
+          const combined = [check.stdout ?? "", check.stderr ?? "", check.error?.message ?? ""]
+            .filter(Boolean)
+            .join("\n")
+            .trim();
+          const tail = combined.length > 800 ? combined.slice(combined.length - 800) : combined;
+          throw new WorkspaceError(
+            "MERGE_VERIFY_FAILED",
+            `Integration check '${verifyCommand}' failed after merging '${params.memberName}' (exit=${String(check.status)}). Root workspace rolled back to ${prevHead.slice(0, 8)}.`,
+            {
+              verifyCommand,
+              exitCode: check.status,
+              signal: check.signal,
+              output: tail,
+              prevHead,
+              branchName: params.branchName,
+              memberName: params.memberName,
+            },
+          );
+        }
+      }
     }
     cleanupWorkspaceFiles(rootReal, wsReal, params.mode, params.branchName);
-    return { merged: true, commitsMerged: status.unmergedCommits.length };
+    return {
+      merged: true,
+      commitsMerged: status.unmergedCommits.length,
+      verified: Boolean(verifyCommand),
+    };
   }
 
   if (!params.discard && !status.clean) {

@@ -20,6 +20,7 @@
     "integrations/**/*.ts",
     "ui/**/*.ts",
     "cli/**/*.ts",
+    "sim/**/*.ts",
     "tests/**/*.ts"
   ]
 }

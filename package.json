@@ -13,6 +13,7 @@
   "scripts": {
     "test": "node --test tests/*.test.ts",
     "test:live": "node scripts/verify-live-swarm.ts",
+    "sim": "node sim/run.ts",
     "demo": "node bin/swarmloop.ts demo",
     "start": "node bin/swarmloop.ts up"
   },

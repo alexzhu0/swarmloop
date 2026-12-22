@@ -145,6 +145,8 @@ export class ProfileRegistry {
         command: cfg.command,
         env: cfg.env,
         config: cfg.config,
+        fallbackProfile: typeof cfg.fallbackProfile === "string" ? cfg.fallbackProfile : undefined,
+        cooldownMs: typeof cfg.cooldownMs === "number" ? cfg.cooldownMs : undefined,
       });
     }
   }

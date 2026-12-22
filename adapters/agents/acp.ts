@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import {
   buildTurnEnv,
+  classifyDriverError,
+  killProcessGroup,
   type AgentAdapter,
   type AgentTurnInput,
   type AgentTurnOutput,
@@ -32,11 +34,60 @@ export const acpAdapter: AgentAdapter = {
       cwd: input.cwd,
       env: buildTurnEnv(input),
       shell: false,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
 
     const stderrChunks: Buffer[] = [];
-    child.stderr.on("data", (c: Buffer) => stderrChunks.push(c));
+    let wallTimer: ReturnType<typeof setTimeout> | undefined;
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelKillEscalation: (() => void) | undefined;
+    let timedOut: "wall_clock" | "inactivity" | undefined;
+
+    const timeoutMs =
+      typeof input.profile.config?.timeoutMs === "number" ? input.profile.config.timeoutMs : 600_000;
+    const inactivityTimeoutMs =
+      typeof input.profile.config?.inactivityTimeoutMs === "number"
+        ? input.profile.config.inactivityTimeoutMs
+        : undefined;
+
+    const resetInactivity = () => {
+      if (!inactivityTimeoutMs || inactivityTimeoutMs <= 0) return;
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        timedOut = "inactivity";
+        cancelKillEscalation = killProcessGroup(child);
+        failAll(new Error("ACP terminated due to streaming inactivity timeout"));
+      }, inactivityTimeoutMs);
+      inactivityTimer.unref?.();
+    };
+
+    const onAbort = () => {
+      cancelKillEscalation = killProcessGroup(child);
+      failAll(new Error("ACP turn aborted"));
+    };
+
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onAbort();
+      } else {
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    if (timeoutMs > 0) {
+      wallTimer = setTimeout(() => {
+        timedOut = "wall_clock";
+        cancelKillEscalation = killProcessGroup(child);
+        failAll(new Error("ACP terminated due to wall-clock timeout"));
+      }, timeoutMs);
+      wallTimer.unref?.();
+    }
+
+    child.stderr.on("data", (c: Buffer) => {
+      stderrChunks.push(c);
+      resetInactivity();
+    });
 
     let nextId = 1;
     const pending = new Map<
@@ -71,6 +122,7 @@ export const acpAdapter: AgentAdapter = {
     });
 
     child.stdout.on("data", (data: Buffer) => {
+      resetInactivity();
       buffer += data.toString("utf8");
       let newlineIdx = buffer.indexOf("\n");
       while (newlineIdx !== -1) {
@@ -105,6 +157,7 @@ export const acpAdapter: AgentAdapter = {
       }
     });
 
+    resetInactivity();
     try {
       await sendRequest("initialize", {
         protocolVersion: 1,
@@ -142,17 +195,31 @@ export const acpAdapter: AgentAdapter = {
           : null,
       };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      const classified = classifyDriverError({ error: message, stderr, timedOut });
       return {
         text: chunks.join(""),
-        error: err instanceof Error ? err.message : String(err),
+        error: message,
+        ...classified,
       };
     } finally {
+      if (wallTimer) clearTimeout(wallTimer);
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      if (input.signal) {
+        input.signal.removeEventListener("abort", onAbort);
+      }
       try {
         child.stdin.end();
-        child.kill("SIGTERM");
       } catch {
         // ignore
       }
+      if (!cancelKillEscalation) {
+        cancelKillEscalation = killProcessGroup(child, 500);
+      }
+      child.once("close", () => {
+        cancelKillEscalation?.();
+      });
     }
   },
 };

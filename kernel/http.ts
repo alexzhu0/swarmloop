@@ -1,7 +1,13 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { expandMemberNames, isGroupMemberMatch } from "./mentions.ts";
-import { explainWhy, getMemberByTurnTokenHash, isPostVisibleToMember } from "./query.ts";
+import {
+  explainWhy,
+  findClaimedTurnById,
+  getMemberByTurnTokenHash,
+  isPostVisibleToMember,
+  listReadyMembers,
+} from "./query.ts";
 import { EventSourcedStore, hashTurnToken } from "./store.ts";
 import {
   KernelDecisionError,
@@ -10,7 +16,10 @@ import {
   type ChannelOp,
   type LedgerEvent,
   type MemberState,
+  type SessionRef,
   type SwarmState,
+  type TokenUsage,
+  type TurnErrorKind,
   type WorkspaceMode,
 } from "./types.ts";
 import {
@@ -64,8 +73,64 @@ function sendJson(res: ServerResponse, statusCode: number, data: unknown): void 
   res.end(body);
 }
 
-function sendError(res: ServerResponse, statusCode: number, code: string, message: string): void {
-  sendJson(res, statusCode, { ok: false, error: { code, message } });
+function sendError(
+  res: ServerResponse,
+  statusCode: number,
+  code: string,
+  message: string,
+  extra?: Record<string, unknown>,
+): void {
+  sendJson(res, statusCode, { ok: false, error: { code, message }, ...(extra ?? {}) });
+}
+
+function postMergeGateHandoff(
+  store: EventSourcedStore,
+  swarmId: string,
+  target: MemberState,
+  actor: string,
+  err: WorkspaceError,
+): void {
+  const replyTo = actor === "human" ? "coordinator" : actor;
+  const details = err.details ?? {};
+  let body: string;
+  if (err.code === "MERGE_CONFLICT") {
+    const files = Array.isArray(details.conflictedFiles)
+      ? (details.conflictedFiles as string[]).join(", ")
+      : "";
+    body = `@${target.name} [MERGE GATE REJECTED · MERGE_CONFLICT] Merging branch '${target.branchName ?? target.name}' into main conflicted${files ? ` on: ${files}` : ""}. The root workspace merge was cleanly aborted and remains untouched. Rebase your worktree onto main, resolve the conflicts, commit, and notify '${replyTo}' when ready to merge again.`;
+  } else {
+    const cmd = typeof details.verifyCommand === "string" ? details.verifyCommand : "verifyCommand";
+    const output = typeof details.output === "string" ? details.output : "";
+    body = `@${target.name} [MERGE GATE REJECTED · VERIFY_FAILED] Integration check '${cmd}' failed after merging '${target.branchName ?? target.name}'. The root workspace was rolled back cleanly. Fix the failure in your worktree, commit, and notify '${replyTo}' when ready.${output ? `\nVerification output:\n${output}` : ""}`;
+  }
+  store.dispatch({
+    type: "PostMessage",
+    swarmId,
+    actor: "kernel",
+    body,
+    kind: "system_notice",
+  });
+}
+
+function verifyJobAuth(
+  req: IncomingMessage,
+  turn: { turnTokenHash: string; workerId?: string },
+  bodyWorkerId?: string,
+): void {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    const rawToken = authHeader.slice("Bearer ".length).trim();
+    if (!rawToken || hashTurnToken(rawToken) !== turn.turnTokenHash) {
+      throw new KernelDecisionError("INVALID_TURN_TOKEN", "Invalid or expired turn capability token.");
+    }
+    return;
+  }
+  if (turn.workerId && bodyWorkerId !== turn.workerId) {
+    throw new KernelDecisionError(
+      "FORBIDDEN_ACTION",
+      `Job lease is owned by worker '${turn.workerId}'. Provide matching workerId or Bearer turn token.`,
+    );
+  }
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -206,6 +271,7 @@ export async function startKernelHttpServer(
           options.defaultCoordinatorProfile ??
           "command";
         const coordinatorModel = optionalString(body, "coordinatorModel");
+        const verifyCommand = optionalString(body, "verifyCommand");
         const initialMessage = optionalString(body, "initialMessage");
         const idempotencyKey = optionalString(body, "idempotencyKey");
 
@@ -218,6 +284,7 @@ export async function startKernelHttpServer(
             rootWorkspace,
             coordinatorProfile,
             coordinatorModel,
+            verifyCommand,
             initialMessage,
           },
           { idempotencyKey },
@@ -227,6 +294,208 @@ export async function startKernelHttpServer(
           swarmId,
           swarm: store.getState().swarms[swarmId],
         });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/jobs/claim") {
+        const body = await readJsonBody(req);
+        const workerId = optionalString(body, "workerId");
+        const filterSwarmId = optionalString(body, "swarmId");
+        const filterMemberName = optionalString(body, "memberName");
+        const filterProfiles = optionalStringArray(body, "profiles");
+        const requestedLeaseMs = optionalPositiveInt(body, "leaseMs") ?? 60_000;
+        const leaseMs = Math.min(600_000, Math.max(1_000, requestedLeaseMs));
+        const sameProfileForkSupported = optionalBoolean(body, "sameProfileForkSupported") ?? false;
+        const nowMs = Date.now();
+
+        const currentState = store.getState();
+        const candidateSwarms = filterSwarmId
+          ? currentState.swarms[filterSwarmId]
+            ? [currentState.swarms[filterSwarmId]]
+            : []
+          : Object.values(currentState.swarms);
+
+        for (const sw of candidateSwarms) {
+          store.dispatch({ type: "ExpireStaleLeases", swarmId: sw.swarmId }, { nowMs });
+        }
+
+        const freshState = store.getState();
+        const swarmsToScan = filterSwarmId
+          ? freshState.swarms[filterSwarmId]
+            ? [freshState.swarms[filterSwarmId]]
+            : []
+          : Object.values(freshState.swarms);
+
+        for (const sw of swarmsToScan) {
+          if (sw.status !== "active") continue;
+          const ready = listReadyMembers(sw, nowMs);
+          for (const candidateName of ready) {
+            if (filterMemberName && candidateName !== filterMemberName) continue;
+            const member = sw.members[candidateName];
+            if (!member) continue;
+            if (filterProfiles && filterProfiles.length > 0 && !filterProfiles.includes(member.profile)) {
+              continue;
+            }
+
+            const turnToken = crypto.randomBytes(24).toString("hex");
+            const turnTokenHash = hashTurnToken(turnToken);
+            const events = store.dispatch(
+              {
+                type: "ClaimNextTurn",
+                swarmId: sw.swarmId,
+                memberName: candidateName,
+                turnTokenHash,
+                sameProfileForkSupported,
+                leaseMs,
+                workerId,
+              },
+              { nowMs },
+            );
+            const claimedEv = events.find((e) => e.type === "TurnClaimed");
+            if (!claimedEv || claimedEv.type !== "TurnClaimed") {
+              continue;
+            }
+            const turn = claimedEv.payload.turn;
+            const updatedSwarm = store.getState().swarms[sw.swarmId];
+            const unreadPosts = updatedSwarm
+              ? updatedSwarm.board.filter(
+                  (p) =>
+                    p.seq > turn.boardCursorStart &&
+                    p.seq <= turn.boardCursorEnd &&
+                    isPostVisibleToMember(p, member),
+                )
+              : [];
+            sendJson(res, 200, {
+              ok: true,
+              job: {
+                jobId: turn.turnId,
+                turnId: turn.turnId,
+                swarmId: sw.swarmId,
+                memberName: member.name,
+                profile: member.profile,
+                model: member.model,
+                workspaceMode: member.workspaceMode,
+                workspacePath: member.workspacePath,
+                branchName: member.branchName,
+                owns: member.owns,
+                turnToken,
+                leaseExpiresAtMs: turn.leaseExpiresAtMs ?? nowMs + leaseMs,
+                handoffMode: turn.handoffMode,
+                triggerPostSeqs: turn.triggerPostSeqs,
+                unreadPosts,
+              },
+            });
+            return;
+          }
+        }
+
+        sendJson(res, 200, { ok: true, job: null });
+        return;
+      }
+
+      const jobHeartbeatMatch = /^\/v1\/jobs\/([^/]+)\/heartbeat$/.exec(pathname);
+      if (method === "POST" && jobHeartbeatMatch) {
+        const jobId = decodeURIComponent(jobHeartbeatMatch[1]);
+        const body = await readJsonBody(req);
+        const found = findClaimedTurnById(store.getState(), jobId);
+        if (!found) {
+          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
+          return;
+        }
+        const workerId = optionalString(body, "workerId");
+        verifyJobAuth(req, found.turn, workerId);
+        const requestedLeaseMs = optionalPositiveInt(body, "leaseMs") ?? 60_000;
+        const leaseMs = Math.min(600_000, Math.max(1_000, requestedLeaseMs));
+        const events = store.dispatch({
+          type: "HeartbeatTurn",
+          swarmId: found.swarm.swarmId,
+          turnId: found.turn.turnId,
+          memberName: found.turn.memberName,
+          leaseMs,
+          workerId,
+        });
+        const hbEv = events.find((e) => e.type === "TurnHeartbeat");
+        const leaseExpiresAtMs =
+          hbEv && hbEv.type === "TurnHeartbeat" ? hbEv.payload.leaseExpiresAtMs : Date.now() + leaseMs;
+        sendJson(res, 200, {
+          ok: true,
+          jobId: found.turn.turnId,
+          leaseExpiresAtMs,
+        });
+        return;
+      }
+
+      const jobCompleteMatch = /^\/v1\/jobs\/([^/]+)\/complete$/.exec(pathname);
+      if (method === "POST" && jobCompleteMatch) {
+        const jobId = decodeURIComponent(jobCompleteMatch[1]);
+        const body = await readJsonBody(req);
+        const found = findClaimedTurnById(store.getState(), jobId);
+        if (!found) {
+          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
+          return;
+        }
+        const workerId = optionalString(body, "workerId");
+        verifyJobAuth(req, found.turn, workerId);
+        const summary = optionalString(body, "summary");
+        const sessionRef =
+          body.sessionRef === null
+            ? null
+            : isRecord(body.sessionRef)
+              ? (body.sessionRef as unknown as SessionRef)
+              : undefined;
+        const usage = isRecord(body.usage) ? (body.usage as unknown as TokenUsage) : undefined;
+        const events = store.dispatch({
+          type: "CompleteTurn",
+          swarmId: found.swarm.swarmId,
+          turnId: found.turn.turnId,
+          memberName: found.turn.memberName,
+          summary,
+          sessionRef,
+          usage,
+        });
+        sendJson(res, 200, { ok: true, events });
+        return;
+      }
+
+      const jobFailMatch = /^\/v1\/jobs\/([^/]+)\/fail$/.exec(pathname);
+      if (method === "POST" && jobFailMatch) {
+        const jobId = decodeURIComponent(jobFailMatch[1]);
+        const body = await readJsonBody(req);
+        const found = findClaimedTurnById(store.getState(), jobId);
+        if (!found) {
+          sendError(res, 404, "TURN_NOT_FOUND", `Active job '${jobId}' not found.`);
+          return;
+        }
+        const workerId = optionalString(body, "workerId");
+        verifyJobAuth(req, found.turn, workerId);
+        const errorMsg = requireString(body, "error");
+        const rawKind = optionalString(body, "errorKind");
+        const errorKind: TurnErrorKind | undefined =
+          rawKind === "rate_limit" ||
+          rawKind === "quota_exhausted" ||
+          rawKind === "timeout" ||
+          rawKind === "fatal_crash"
+            ? rawKind
+            : undefined;
+        const rewindCursor = optionalBoolean(body, "rewindCursor") ?? true;
+        const limitedUntilMs =
+          typeof body.limitedUntilMs === "number" && Number.isFinite(body.limitedUntilMs)
+            ? body.limitedUntilMs
+            : undefined;
+        const rawReset = optionalString(body, "resetState");
+        const resetState: "waiting" | "stopped" = rawReset === "stopped" ? "stopped" : "waiting";
+        const events = store.dispatch({
+          type: "FailTurn",
+          swarmId: found.swarm.swarmId,
+          turnId: found.turn.turnId,
+          memberName: found.turn.memberName,
+          error: errorMsg,
+          errorKind,
+          rewindCursor,
+          limitedUntilMs,
+          resetState,
+        });
+        sendJson(res, 200, { ok: true, events });
         return;
       }
 
@@ -464,6 +733,7 @@ export async function startKernelHttpServer(
             const workspaceMode: WorkspaceMode = parseWorkspaceMode(body.workspace);
             const forkFrom = optionalString(body, "fork");
             const channels = optionalStringArray(body, "channels");
+            const owns = optionalStringArray(body, "owns");
             const n = optionalPositiveInt(body, "n");
             const tasks = optionalStringArray(body, "tasks");
 
@@ -488,6 +758,7 @@ export async function startKernelHttpServer(
                 workspacePath: ws.workspacePath,
                 branchName: ws.branchName,
                 taskSlice: expanded.slices[idx],
+                owns,
               };
             });
 
@@ -504,6 +775,7 @@ export async function startKernelHttpServer(
                 workspaceMode,
                 forkFrom,
                 channels,
+                owns,
                 n,
                 tasks,
                 provisioned,
@@ -560,6 +832,7 @@ export async function startKernelHttpServer(
             const merge = optionalBoolean(body, "merge") ?? false;
             const discard = optionalBoolean(body, "discard") ?? false;
             const reason = optionalString(body, "reason");
+            const verifyCommand = optionalString(body, "verifyCommand") ?? swarm.verifyCommand;
             const exact = swarm.members[targetName];
             const canKill = (m: MemberState) =>
               m.role !== "coordinator" &&
@@ -584,15 +857,37 @@ export async function startKernelHttpServer(
                 return;
               }
 
-              const teardown = teardownWorkspace({
-                rootWorkspace: swarm.rootWorkspace,
-                workspacePath: exact.workspacePath,
-                branchName: exact.branchName,
-                mode: exact.workspaceMode,
-                merge,
-                discard,
-                memberName: exact.name,
-              });
+              let teardown: ReturnType<typeof teardownWorkspace>;
+              try {
+                teardown = teardownWorkspace({
+                  rootWorkspace: swarm.rootWorkspace,
+                  workspacePath: exact.workspacePath,
+                  branchName: exact.branchName,
+                  mode: exact.workspaceMode,
+                  merge,
+                  discard,
+                  memberName: exact.name,
+                  verifyCommand,
+                });
+              } catch (err) {
+                if (
+                  err instanceof WorkspaceError &&
+                  (err.code === "MERGE_CONFLICT" || err.code === "MERGE_VERIFY_FAILED")
+                ) {
+                  postMergeGateHandoff(store, swarmId, exact, auth.actor, err);
+                  sendJson(res, 409, {
+                    ok: false,
+                    handoffPosted: true,
+                    error: {
+                      code: err.code,
+                      message: err.message,
+                      details: err.details,
+                    },
+                  });
+                  return;
+                }
+                throw err;
+              }
 
               const events = store.dispatch(
                 {
@@ -633,32 +928,64 @@ export async function startKernelHttpServer(
             }
 
             const teardowns: Record<string, ReturnType<typeof teardownWorkspace>> = {};
+            const killedNames: string[] = [];
+            const allEvents: LedgerEvent[] = [];
             for (const target of permitted) {
-              teardowns[target.name] = teardownWorkspace({
-                rootWorkspace: swarm.rootWorkspace,
-                workspacePath: target.workspacePath,
-                branchName: target.branchName,
-                mode: target.workspaceMode,
-                merge,
-                discard,
-                memberName: target.name,
-              });
+              try {
+                teardowns[target.name] = teardownWorkspace({
+                  rootWorkspace: swarm.rootWorkspace,
+                  workspacePath: target.workspacePath,
+                  branchName: target.branchName,
+                  mode: target.workspaceMode,
+                  merge,
+                  discard,
+                  memberName: target.name,
+                  verifyCommand,
+                });
+              } catch (err) {
+                if (
+                  err instanceof WorkspaceError &&
+                  (err.code === "MERGE_CONFLICT" || err.code === "MERGE_VERIFY_FAILED")
+                ) {
+                  postMergeGateHandoff(store, swarmId, target, auth.actor, err);
+                  sendJson(res, 409, {
+                    ok: false,
+                    handoffPosted: true,
+                    result: { killed: killedNames, teardowns },
+                    error: {
+                      code: err.code,
+                      message: err.message,
+                      details: err.details,
+                    },
+                  });
+                  return;
+                }
+                throw err;
+              }
+              const killEvs = store.dispatch(
+                {
+                  type: "KillMember",
+                  swarmId,
+                  actor: auth.actor,
+                  targetName: target.name,
+                  reason:
+                    reason ??
+                    (merge
+                      ? "merged group workspace"
+                      : discard
+                        ? "discarded group workspace"
+                        : "group teardown"),
+                },
+                { idempotencyKey: idempotencyKey ? `${idempotencyKey}:${target.name}` : undefined },
+              );
+              allEvents.push(...killEvs);
+              killedNames.push(target.name);
             }
 
-            const events = store.dispatch(
-              {
-                type: "KillMember",
-                swarmId,
-                actor: auth.actor,
-                targetName,
-                reason: reason ?? (merge ? "merged group workspaces" : discard ? "discarded group workspaces" : "group teardown"),
-              },
-              { idempotencyKey },
-            );
             sendJson(res, 200, {
               ok: true,
-              events,
-              result: { killed: permitted.map((m) => m.name), teardowns },
+              events: allEvents,
+              result: { killed: killedNames, teardowns },
             });
             return;
           }
@@ -838,7 +1165,14 @@ export async function startKernelHttpServer(
         return;
       }
       if (err instanceof WorkspaceError) {
-        sendError(res, 409, err.code, err.message);
+        sendJson(res, 409, {
+          ok: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        });
         return;
       }
       sendError(res, 500, "INTERNAL_ERROR", err instanceof Error ? err.message : String(err));

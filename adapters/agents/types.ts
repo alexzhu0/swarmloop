@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SessionRef, TokenUsage } from "../../kernel/types.ts";
+import type { SessionRef, TokenUsage, TurnErrorKind } from "../../kernel/types.ts";
 
 const AGENTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -15,6 +15,8 @@ export interface RuntimeProfile {
   command?: string[];
   env?: Record<string, string>;
   config?: Record<string, unknown>;
+  fallbackProfile?: string;
+  cooldownMs?: number;
 }
 
 export interface AgentTurnInput {
@@ -40,6 +42,8 @@ export interface AgentTurnOutput {
   sessionRef?: SessionRef | null;
   usage?: TokenUsage;
   error?: string;
+  errorKind?: TurnErrorKind;
+  retryAfterMs?: number;
 }
 
 export interface AgentAdapter {
@@ -67,6 +71,46 @@ export interface SpawnResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  timedOut?: "wall_clock" | "inactivity";
+  aborted?: boolean;
+}
+
+export function killProcessGroup(child: ChildProcess, graceMs = 3_000): () => void {
+  const pid = child.pid;
+  const sendSig = (sig: NodeJS.Signals) => {
+    if (pid && process.platform !== "win32") {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // Fallback to direct child kill if process group already exited
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // ignore already exited
+    }
+  };
+
+  sendSig("SIGTERM");
+
+  let escalationTimer: ReturnType<typeof setTimeout> | undefined;
+  if (graceMs > 0) {
+    escalationTimer = setTimeout(() => {
+      sendSig("SIGKILL");
+    }, graceMs);
+    escalationTimer.unref?.();
+  } else {
+    sendSig("SIGKILL");
+  }
+
+  return () => {
+    if (escalationTimer) {
+      clearTimeout(escalationTimer);
+      escalationTimer = undefined;
+    }
+  };
 }
 
 export function spawnProcess(params: {
@@ -76,6 +120,9 @@ export function spawnProcess(params: {
   env: NodeJS.ProcessEnv;
   stdinText?: string;
   timeoutMs?: number;
+  inactivityTimeoutMs?: number;
+  killGraceMs?: number;
+  onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
   signal?: AbortSignal;
 }): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
@@ -83,27 +130,59 @@ export function spawnProcess(params: {
       cwd: params.cwd,
       env: params.env,
       shell: false,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let wallTimer: ReturnType<typeof setTimeout> | undefined;
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelKillEscalation: (() => void) | undefined;
+    let timedOut: "wall_clock" | "inactivity" | undefined;
+    let aborted = false;
+    let killing = false;
+    const graceMs = params.killGraceMs ?? 3_000;
+
+    const triggerKill = () => {
+      if (killing) return;
+      killing = true;
+      cancelKillEscalation = killProcessGroup(child, graceMs);
+    };
+
+    const resetInactivityTimer = () => {
+      if (!params.inactivityTimeoutMs || params.inactivityTimeoutMs <= 0) return;
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = "inactivity";
+        triggerKill();
+      }, params.inactivityTimeoutMs);
+      inactivityTimer.unref?.();
+    };
 
     const cleanup = () => {
-      if (timer) clearTimeout(timer);
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = undefined;
+      }
+      if (cancelKillEscalation) {
+        cancelKillEscalation();
+        cancelKillEscalation = undefined;
+      }
       if (params.signal) {
         params.signal.removeEventListener("abort", onAbort);
       }
     };
 
     const onAbort = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      aborted = true;
+      triggerKill();
     };
 
     if (params.signal) {
@@ -115,17 +194,26 @@ export function spawnProcess(params: {
     }
 
     if (params.timeoutMs && params.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+      wallTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = "wall_clock";
+        triggerKill();
       }, params.timeoutMs);
+      wallTimer.unref?.();
     }
 
-    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+    resetInactivityTimer();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+      resetInactivityTimer();
+      params.onOutput?.("stdout", chunk.toString("utf8"));
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+      resetInactivityTimer();
+      params.onOutput?.("stderr", chunk.toString("utf8"));
+    });
 
     child.on("error", (err) => {
       if (settled) return;
@@ -143,6 +231,8 @@ export function spawnProcess(params: {
         signal: sig,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        timedOut,
+        aborted: aborted || undefined,
       });
     });
 
@@ -151,6 +241,89 @@ export function spawnProcess(params: {
     }
     child.stdin.end();
   });
+}
+
+const QUOTA_EXHAUSTED_RE =
+  /\b(quota_exhausted|insufficient_quota|billing_hard_limit|account_deactivated)\b|exceeded your current quota|credit balance is too low|out of credits|usage limit reached|payment required|\bhttp\s*402\b/i;
+
+const RATE_LIMIT_RE =
+  /\b(rate_limit(?:_exceeded)?|too_many_requests|overloaded_error|resource_exhausted)\b|rate[- ]?limit|too many requests|\bhttp\s*429\b|\bstatus[:=\s]+429\b|\b429\b.*(?:limit|too many|request|quota)|\b529\b.*overload|try again in \d+|retry[- ]after/i;
+
+const TIMEOUT_RE =
+  /\b(timed out|inactivity timeout|wall-clock timeout|etimedout|lease_expired)\b/i;
+
+const RETRY_AFTER_RE =
+  /(?:retry[- ]after[:=\s]+|try again in\s+)(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)?/i;
+
+export function parseRetryAfterMs(text: string): number | undefined {
+  const match = RETRY_AFTER_RE.exec(text);
+  if (!match) return undefined;
+  const amount = Number.parseFloat(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  const unit = (match[2] ?? "s").toLowerCase();
+  let ms: number;
+  if (unit === "ms" || unit.startsWith("millisecond")) {
+    ms = amount;
+  } else if (unit === "m" || unit.startsWith("min")) {
+    ms = amount * 60_000;
+  } else {
+    ms = amount * 1_000;
+  }
+  return Math.max(1_000, Math.min(3_600_000, Math.round(ms)));
+}
+
+export function classifyDriverError(params: {
+  error?: string;
+  stderr?: string;
+  stdout?: string;
+  timedOut?: "wall_clock" | "inactivity" | boolean;
+  aborted?: boolean;
+}): { errorKind: TurnErrorKind; retryAfterMs?: number } {
+  if (params.timedOut) {
+    return { errorKind: "timeout" };
+  }
+  const combined = [params.error ?? "", params.stderr ?? "", params.stdout ?? ""].join("\n");
+  const retryAfterMs = parseRetryAfterMs(combined);
+
+  if (QUOTA_EXHAUSTED_RE.test(combined)) {
+    return { errorKind: "quota_exhausted", retryAfterMs: retryAfterMs ?? 1_800_000 };
+  }
+  if (RATE_LIMIT_RE.test(combined)) {
+    return { errorKind: "rate_limit", retryAfterMs: retryAfterMs ?? 60_000 };
+  }
+  if (TIMEOUT_RE.test(combined)) {
+    return { errorKind: "timeout" };
+  }
+  return { errorKind: "fatal_crash" };
+}
+
+export function formatSpawnFailure(
+  label: string,
+  res: SpawnResult,
+): { error: string; errorKind: TurnErrorKind; retryAfterMs?: number } {
+  const detail = tailText(res.stderr || res.stdout);
+  let error: string;
+  if (res.timedOut === "inactivity") {
+    error = `${label} terminated due to streaming inactivity timeout${detail ? `: ${detail}` : ""}`;
+  } else if (res.timedOut === "wall_clock") {
+    error = `${label} terminated due to wall-clock timeout${detail ? `: ${detail}` : ""}`;
+  } else if (res.aborted) {
+    error = `${label} aborted${detail ? `: ${detail}` : ""}`;
+  } else {
+    error = `${label} exited with code ${String(res.code)}${res.signal ? ` (signal ${res.signal})` : ""}: ${detail}`;
+  }
+  const classified = classifyDriverError({
+    error,
+    stderr: res.stderr,
+    stdout: res.stdout,
+    timedOut: res.timedOut,
+    aborted: res.aborted,
+  });
+  return {
+    error,
+    errorKind: classified.errorKind,
+    retryAfterMs: classified.retryAfterMs,
+  };
 }
 
 export function tailText(text: string, maxChars = 400): string {

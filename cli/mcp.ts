@@ -62,6 +62,11 @@ export const MCP_TOOLS = [
           items: { type: "string" },
           description: "Optional area channels to subscribe new workers to (for action:'add').",
         },
+        owns: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional file-glob ownership boundaries enforced by Stop-Hooks (for action:'add').",
+        },
         op: {
           type: "string",
           enum: ["create", "subscribe", "unsubscribe", "archive", "list"],
@@ -91,6 +96,10 @@ export const MCP_TOOLS = [
         merge: {
           type: "boolean",
           description: "For kill: cleanly merge worker worktree branch into root workspace before deletion.",
+        },
+        verifyCommand: {
+          type: "string",
+          description: "Optional shell command run as an integration check before accepting a merge on kill.",
         },
         discard: {
           type: "boolean",
@@ -266,6 +275,7 @@ export async function executeSwarmToolCall(
             workspace: (args.workspace as WorkspaceMode | undefined) ?? "inherit",
             fork: typeof args.fork === "string" ? args.fork : undefined,
             channels: Array.isArray(args.channels) ? args.channels.map(String) : undefined,
+            owns: Array.isArray(args.owns) ? args.owns.map(String) : undefined,
             n: typeof args.n === "number" ? args.n : undefined,
             tasks: Array.isArray(args.tasks) ? args.tasks.map(String) : undefined,
           });
@@ -288,6 +298,7 @@ export async function executeSwarmToolCall(
             merge: Boolean(args.merge),
             discard: Boolean(args.discard),
             reason: typeof args.reason === "string" ? args.reason : undefined,
+            verifyCommand: typeof args.verifyCommand === "string" ? args.verifyCommand : undefined,
           });
           return { text: JSON.stringify(res.result ?? { ok: true }, null, 2) };
         }

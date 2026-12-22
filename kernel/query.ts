@@ -1,4 +1,4 @@
-import type { BoardPost, LedgerEvent, MemberState, SwarmState, TurnRecord } from "./types.ts";
+import type { BoardPost, LedgerEvent, MemberState, StoreState, SwarmState, TurnRecord } from "./types.ts";
 
 export function isPostVisibleToMember(post: BoardPost, member: MemberState): boolean {
   if (member.role === "coordinator" || member.name === "coordinator") return true;
@@ -12,12 +12,15 @@ export function getMemberUnreadPosts(swarm: SwarmState, memberName: string): Boa
   return swarm.board.filter((p) => p.seq > member.boardCursor && isPostVisibleToMember(p, member));
 }
 
-export function listReadyMembers(swarm: SwarmState): string[] {
+export function listReadyMembers(swarm: SwarmState, nowMs?: number): string[] {
   if (swarm.status !== "active") return [];
 
   const candidates: Array<{ name: string; earliestSeq: number }> = [];
   for (const member of Object.values(swarm.members)) {
     if (member.state !== "waiting" && member.state !== "stopped") continue;
+    if (nowMs !== undefined && member.limitedUntilMs !== undefined && member.limitedUntilMs > nowMs) {
+      continue;
+    }
     const unread = getMemberUnreadPosts(swarm, member.name);
     const firstTrigger = unread.find((p) => p.mentions.includes(member.name));
     if (firstTrigger) {
@@ -27,6 +30,35 @@ export function listReadyMembers(swarm: SwarmState): string[] {
 
   candidates.sort((a, b) => a.earliestSeq - b.earliestSeq || a.name.localeCompare(b.name));
   return candidates.map((c) => c.name);
+}
+
+export function getNextCooldownExpiryMs(swarm: SwarmState, nowMs: number): number | null {
+  let earliest: number | null = null;
+  for (const member of Object.values(swarm.members)) {
+    if (member.state === "killed") continue;
+    if (member.limitedUntilMs !== undefined && member.limitedUntilMs > nowMs) {
+      if (earliest === null || member.limitedUntilMs < earliest) {
+        earliest = member.limitedUntilMs;
+      }
+    }
+  }
+  return earliest;
+}
+
+export function findClaimedTurnById(
+  state: StoreState,
+  turnId: string,
+): { swarm: SwarmState; turn: TurnRecord; member: MemberState } | null {
+  for (const swarm of Object.values(state.swarms)) {
+    const turn = swarm.turns[turnId];
+    if (turn && turn.status === "claimed") {
+      const member = swarm.members[turn.memberName];
+      if (member) {
+        return { swarm, turn, member };
+      }
+    }
+  }
+  return null;
 }
 
 export function getMemberRecentPosts(
@@ -45,7 +77,7 @@ export function getMemberByTurnTokenHash(
   for (const turn of Object.values(swarm.turns)) {
     if (turn.status === "claimed" && turn.turnTokenHash === turnTokenHash) {
       const member = swarm.members[turn.memberName];
-      if (member) {
+      if (member && member.state !== "killed") {
         return { member, turn };
       }
     }
@@ -157,7 +189,12 @@ export function explainWhy(
         break;
       case "TurnFailed":
         lines.push(
-          `  ${ts} [FAIL] ${ev.payload.turnId} @${ev.payload.memberName}: ${ev.payload.error}`,
+          `  ${ts} [FAIL] ${ev.payload.turnId} @${ev.payload.memberName}${ev.payload.errorKind ? ` [${ev.payload.errorKind}]` : ""}: ${ev.payload.error}`,
+        );
+        break;
+      case "TurnHeartbeat":
+        lines.push(
+          `  ${ts} [HEARTBEAT] ${ev.payload.turnId} @${ev.payload.memberName} (leaseUntil=${ev.payload.leaseExpiresAtMs})`,
         );
         break;
       case "CardAsked":

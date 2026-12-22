@@ -204,6 +204,7 @@ export async function runCli(argv: string[]): Promise<void> {
         rootWorkspace,
         coordinatorProfile,
         coordinatorModel,
+        verifyCommand: getStr(flags, "verify-command"),
       });
       console.log(JSON.stringify({ swarmId: res.swarmId, title: res.swarm.title, status: res.swarm.status }, null, 2));
       return;
@@ -227,6 +228,7 @@ export async function runCli(argv: string[]): Promise<void> {
         workspace: (getStr(flags, "workspace") as WorkspaceMode | undefined) ?? "inherit",
         fork: getStr(flags, "fork"),
         channels: getArr(flags, "channels") ?? getArr(flags, "channel"),
+        owns: getArr(flags, "owns"),
         n: nStr ? Number.parseInt(nStr, 10) : undefined,
         tasks: getArr(flags, "tasks"),
       });
@@ -315,6 +317,7 @@ export async function runCli(argv: string[]): Promise<void> {
         merge: flags.merge === true,
         discard: flags.discard === true,
         reason: getStr(flags, "reason"),
+        verifyCommand: getStr(flags, "verify-command"),
       });
       console.log(JSON.stringify(res.result ?? { ok: true }, null, 2));
       return;
