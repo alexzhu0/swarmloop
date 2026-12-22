@@ -4,6 +4,7 @@ import type {
   HandoffMode,
   SessionRef,
   StoreState,
+  SwarmLimits,
   SwarmState,
   TokenUsage,
   TurnErrorKind,
@@ -42,12 +43,15 @@ export interface ClaimedJob {
   turnId: string;
   swarmId: string;
   memberName: string;
+  role?: "coordinator" | "worker";
   profile: string;
   model?: string;
   workspaceMode: WorkspaceMode;
   workspacePath: string;
   branchName?: string;
   owns?: string[];
+  sessionRef?: SessionRef | null;
+  sessionRotationCount?: number;
   turnToken: string;
   leaseExpiresAtMs: number;
   handoffMode: HandoffMode;
@@ -107,11 +111,18 @@ export class SwarmHttpClient {
               return;
             }
             if ((res.statusCode ?? 500) >= 400) {
-              const errObj = parsed as { error?: { code?: string; message?: string } };
+              const errObj = parsed as {
+                error?: { code?: string; message?: string; details?: Record<string, unknown> };
+              };
               const msg = errObj.error?.message || raw || `HTTP ${res.statusCode}`;
-              const err = new Error(msg) as Error & { code?: string; statusCode?: number };
+              const err = new Error(msg) as Error & {
+                code?: string;
+                statusCode?: number;
+                details?: Record<string, unknown>;
+              };
               err.code = errObj.error?.code;
               err.statusCode = res.statusCode;
+              err.details = errObj.error?.details;
               reject(err);
               return;
             }
@@ -191,6 +202,7 @@ export class SwarmHttpClient {
     coordinatorProfile?: string;
     coordinatorModel?: string;
     verifyCommand?: string;
+    limits?: Partial<SwarmLimits>;
     initialMessage?: string;
   }): Promise<{ swarmId: string; swarm: SwarmState }> {
     return this.request("POST", "/v1/swarms", input);

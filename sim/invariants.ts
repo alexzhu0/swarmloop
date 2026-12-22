@@ -56,6 +56,19 @@ export function observeEventsForShadow(
         shadow.killedMembersBySwarm.set(ev.swarmId, set);
       }
       set.add(ev.payload.memberName);
+    } else if (ev.type === "TurnClaimed") {
+      const swarmBefore = stateBefore.swarms[ev.swarmId];
+      const memberBefore = swarmBefore?.members[ev.payload.turn.memberName];
+      if (
+        memberBefore?.pendingCheckpointHandoff &&
+        !(memberBefore.previousProfile && memberBefore.previousProfile !== memberBefore.profile)
+      ) {
+        assert.equal(
+          ev.payload.turn.handoffMode,
+          "checkpoint_handoff",
+          `Expected checkpoint_handoff after session rotation for ${memberBefore.name} in ${ev.swarmId}, got ${ev.payload.turn.handoffMode}`,
+        );
+      }
     }
   }
 }
@@ -142,6 +155,28 @@ export function assertAllInvariants(
         member.boardCursor >= 0 && member.boardCursor <= swarm.board.length,
         `[${stepLabel}] Member ${member.name} boardCursor=${member.boardCursor} out of bounds [0, ${swarm.board.length}]`,
       );
+      assert.ok(
+        member.sessionInputTokens >= 0 && member.sessionInputTokens <= member.usage.inputTokens,
+        `[${stepLabel}] Member ${member.name} sessionInputTokens=${member.sessionInputTokens} out of bounds [0, ${member.usage.inputTokens}]`,
+      );
+      if (member.state !== "killed" && swarm.limits.maxSessionInputTokens > 0) {
+        assert.ok(
+          member.sessionInputTokens < swarm.limits.maxSessionInputTokens,
+          `[${stepLabel}] Member ${member.name} sessionInputTokens=${member.sessionInputTokens} was not rotated at limit ${swarm.limits.maxSessionInputTokens}`,
+        );
+      }
+      if (member.pendingCheckpointHandoff) {
+        assert.equal(
+          member.sessionRef,
+          null,
+          `[${stepLabel}] Member ${member.name} has pendingCheckpointHandoff=true but non-null sessionRef`,
+        );
+        assert.equal(
+          member.sessionInputTokens,
+          0,
+          `[${stepLabel}] Member ${member.name} has pendingCheckpointHandoff=true but sessionInputTokens=${member.sessionInputTokens}`,
+        );
+      }
 
       const activeClaims = claimedTurnsByMember.get(member.name) ?? [];
       assert.ok(

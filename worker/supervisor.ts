@@ -17,7 +17,7 @@ import { getWorkspaceGitSummary } from "../workspace/git-worktree.ts";
 import type { ProfileRegistry } from "../adapters/agents/registry.ts";
 import { classifyDriverError } from "../adapters/agents/types.ts";
 import type { ChannelNotifier } from "../adapters/channels/desktop.ts";
-import { evaluateTurnStopHooks } from "./stop-hooks.ts";
+import { evaluateTurnStopHooks, isDoneClaimText } from "./stop-hooks.ts";
 
 export interface SupervisorOptions {
   store: EventSourcedStore;
@@ -600,6 +600,7 @@ export class SwarmSupervisor {
         turnToken,
         model: member.model,
         sessionRef: member.sessionRef,
+        sessionRotationCount: member.sessionRotationCount,
         forkSessionRef,
         signal,
       });
@@ -700,12 +701,12 @@ export class SwarmSupervisor {
       const plannedPostText = parsed.receipt?.post ?? parsed.cleanText ?? "";
       const authoredDonePost = swarmBeforeComplete
         ? swarmBeforeComplete.board.some(
-            (p) => p.triggerTurnId === turn.turnId && /^\[done\]/i.test(p.body.trim()),
+            (p) => p.triggerTurnId === turn.turnId && isDoneClaimText(p.body),
           )
         : false;
       const claimsDone =
         Boolean(parsed.receipt?.complete) ||
-        /^\[done\]/i.test(plannedPostText.trim()) ||
+        isDoneClaimText(plannedPostText) ||
         authoredDonePost;
 
       const rejectionKey = `${swarmId}:${member.name}`;

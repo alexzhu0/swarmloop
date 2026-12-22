@@ -143,6 +143,12 @@ export function matchFileGlob(filePath: string, pattern: string): boolean {
   return false;
 }
 
+const DONE_CLAIM_RE = /^(?:@[#a-z0-9][a-z0-9_-]*[\s,:]*)*\[done\]/i;
+
+export function isDoneClaimText(text: string): boolean {
+  return DONE_CLAIM_RE.test(text.trim());
+}
+
 export function findOwnershipViolations(changedFiles: string[], owns: string[]): string[] {
   if (owns.length === 0 || changedFiles.length === 0) return [];
   const violations: string[] = [];
@@ -190,7 +196,7 @@ export function evaluateTurnStopHooks(params: {
       }
     }
 
-    if (isIsolatedWorkspace && !hasOpenApprovalCard && changed.dirtyFiles.length > 0) {
+    if (isIsolatedWorkspace && (claimsDone || !hasOpenApprovalCard) && changed.dirtyFiles.length > 0) {
       violations.push({
         code: "DIRTY_WORKTREE",
         files: changed.dirtyFiles,

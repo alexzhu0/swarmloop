@@ -35,8 +35,13 @@ export function buildOpenClawInvocation(input: AgentTurnInput): OpenClawInvocati
     return { program, args, mode, json: useJson };
   }
 
+  const rotationSuffix =
+    input.sessionRotationCount && input.sessionRotationCount > 0
+      ? `-r${input.sessionRotationCount}`
+      : "";
   const sessionId =
-    input.sessionRef?.sessionId ?? `swarmloop-${input.swarmId}-${input.memberName}`;
+    input.sessionRef?.sessionId ??
+    `swarmloop-${input.swarmId}-${input.memberName}${rotationSuffix}`;
   const useLocal = cfg.local !== false;
   const args: string[] = ["agent"];
   if (useLocal) {

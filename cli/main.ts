@@ -8,6 +8,7 @@ import { EventSourcedStore } from "../kernel/store.ts";
 import type { WorkspaceMode } from "../kernel/types.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
 import { renderDashboardHtml } from "../ui/dashboard.ts";
+import { SwarmPullWorker } from "../worker/pull-worker.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
 import { runDemo } from "./demo.ts";
 import { startMcpStdioServer } from "./mcp.ts";
@@ -81,7 +82,8 @@ function printHelp(): void {
   console.log(`swarmloop — Cross-Architecture Portable Multi-Agent Swarm Kernel
 
 Usage:
-  swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json]
+  swarmloop up [--port 7788] [--state-dir ~/.swarmloop] [--profiles profiles.json] [--no-supervisor]
+  swarmloop worker --api <url> [--worker-id <id>] [--swarm <id>] [--member <name>] [--profile <p>] [--profiles profiles.json] [--state-dir <dir>] [--concurrency 4] [--lease-ms 60000] [--heartbeat-ms 20000] [--poll-ms 250]
   swarmloop demo
   swarmloop init --title "..." --goal "..." [--workspace .] [--coordinator pi|openclaw|claude|codex|dsh]
   swarmloop add --swarm <id> --name <worker> --profile <profile> --brief "..." [--workspace inherit|share|branch] [--fork <member>] [--channel <ch>] [--n 2] [--tasks "slice 1" --tasks "slice 2"]
@@ -165,23 +167,81 @@ export async function runCli(argv: string[]): Promise<void> {
         renderDashboard: renderDashboardHtml,
       });
 
-      const supervisor = new SwarmSupervisor({
-        store,
-        registry,
-        apiUrl: server.url,
-        channels,
-        onLog: (msg) => console.error(`[swarmloop] ${msg}`),
-      });
-      supervisor.start();
+      const supervisor =
+        flags["no-supervisor"] === true
+          ? null
+          : new SwarmSupervisor({
+              store,
+              registry,
+              apiUrl: server.url,
+              channels,
+              onLog: (msg) => console.error(`[swarmloop] ${msg}`),
+            });
+      supervisor?.start();
 
       console.log(`Swarmloop kernel + dashboard running at ${server.url}`);
       console.log(`State ledger : ${store.ledgerPath}`);
       console.log(`Profiles     : ${registry.list().map((p) => p.id).join(", ")}`);
+      if (!supervisor) {
+        console.log(`Supervisor   : disabled (connect remote workers via 'swarmloop worker --api ${server.url}')`);
+      }
 
       const shutdown = async () => {
         console.log("\nShutting down swarmloop...");
-        await supervisor.stop();
+        await supervisor?.stop();
         await server.close();
+        process.exit(0);
+      };
+      process.on("SIGINT", () => void shutdown());
+      process.on("SIGTERM", () => void shutdown());
+      return;
+    }
+
+    case "worker": {
+      const apiUrl = getStr(flags, "api") ?? process.env.SWARMLOOP_API_URL;
+      if (!apiUrl) {
+        throw new Error("Missing --api <url> (or SWARMLOOP_API_URL)");
+      }
+      const stateDir =
+        getStr(flags, "state-dir") ??
+        process.env.SWARMLOOP_STATE_DIR ??
+        path.join(os.homedir(), ".swarmloop");
+      const profilesFile = getStr(flags, "profiles");
+      const registry = loadDefaultRegistry(stateDir, profilesFile);
+
+      const parseOptionalInt = (key: string): number | undefined => {
+        const raw = getStr(flags, key);
+        if (raw === undefined) return undefined;
+        const n = Number.parseInt(raw, 10);
+        if (!Number.isFinite(n) || n < 0) {
+          throw new Error(`Invalid integer value for --${key}: '${raw}'`);
+        }
+        return n;
+      };
+
+      const worker = new SwarmPullWorker({
+        apiUrl,
+        registry,
+        workerId: getStr(flags, "worker-id"),
+        stateDir,
+        swarmId: getStr(flags, "swarm") ?? process.env.SWARMLOOP_SWARM_ID,
+        memberName: getStr(flags, "member"),
+        profiles: getArr(flags, "profiles-filter") ?? getArr(flags, "profile"),
+        maxConcurrentJobs: parseOptionalInt("concurrency"),
+        pollIntervalMs: parseOptionalInt("poll-ms"),
+        leaseMs: parseOptionalInt("lease-ms"),
+        heartbeatIntervalMs: parseOptionalInt("heartbeat-ms"),
+        keepProcessAlive: true,
+        onLog: (msg) => console.error(`[swarmloop-worker] ${msg}`),
+      });
+
+      worker.start();
+      console.log(`Swarmloop HTTP pull-worker '${worker.workerId}' connected to ${apiUrl}`);
+      console.log(`Profiles     : ${registry.list().map((p) => p.id).join(", ")}`);
+
+      const shutdown = async () => {
+        console.log(`\nShutting down pull-worker '${worker.workerId}'...`);
+        await worker.stop();
         process.exit(0);
       };
       process.on("SIGINT", () => void shutdown());

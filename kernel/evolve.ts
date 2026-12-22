@@ -1,4 +1,4 @@
-import type { LedgerEvent, StoreState, SwarmState } from "./types.ts";
+import { DEFAULT_SWARM_LIMITS, type LedgerEvent, type StoreState, type SwarmState } from "./types.ts";
 
 function cloneSwarm(swarm: SwarmState): SwarmState {
   return {
@@ -27,7 +27,7 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         status: "active",
         createdAtMs: event.timestampMs,
         updatedAtMs: event.timestampMs,
-        limits: { ...p.limits },
+        limits: { ...DEFAULT_SWARM_LIMITS, ...p.limits },
         channels: {
           main: {
             name: "main",
@@ -52,6 +52,8 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
             boardCursor: 0,
             activeTurnId: null,
             sessionRef: null,
+            sessionInputTokens: 0,
+            sessionRotationCount: 0,
             createdAtMs: event.timestampMs,
             turnCount: 0,
             usage: { inputTokens: 0, outputTokens: 0 },
@@ -83,6 +85,8 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
       const swarm = cloneSwarm(prev);
       swarm.members[event.payload.member.name] = {
         ...event.payload.member,
+        sessionInputTokens: event.payload.member.sessionInputTokens ?? 0,
+        sessionRotationCount: event.payload.member.sessionRotationCount ?? 0,
         channels: event.payload.member.channels.slice(),
         owns: event.payload.member.owns?.slice(),
         usage: { ...event.payload.member.usage },
@@ -107,8 +111,28 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         profile: event.payload.profile,
         model: event.payload.model,
         sessionRef: profileChanged ? null : member.sessionRef,
+        sessionInputTokens: profileChanged ? 0 : (member.sessionInputTokens ?? 0),
+        pendingCheckpointHandoff: profileChanged ? undefined : member.pendingCheckpointHandoff,
         limitedUntilMs: undefined,
         consecutiveFailures: 0,
+      };
+      swarm.updatedAtMs = event.timestampMs;
+      nextSwarms[event.swarmId] = swarm;
+      break;
+    }
+
+    case "MemberSessionRotated": {
+      const prev = state.swarms[event.swarmId];
+      if (!prev) break;
+      const member = prev.members[event.payload.memberName];
+      if (!member) break;
+      const swarm = cloneSwarm(prev);
+      swarm.members[member.name] = {
+        ...member,
+        sessionRef: null,
+        sessionInputTokens: 0,
+        sessionRotationCount: (member.sessionRotationCount ?? 0) + 1,
+        pendingCheckpointHandoff: true,
       };
       swarm.updatedAtMs = event.timestampMs;
       nextSwarms[event.swarmId] = swarm;
@@ -198,14 +222,20 @@ export function evolve(state: StoreState, event: LedgerEvent): StoreState {
         summary: p.summary,
         usage: p.usage,
       };
-      const addIn = p.usage?.inputTokens ?? 0;
-      const addOut = p.usage?.outputTokens ?? 0;
+      const rawIn = p.usage?.inputTokens;
+      const rawOut = p.usage?.outputTokens;
+      const addIn =
+        typeof rawIn === "number" && Number.isFinite(rawIn) && rawIn > 0 ? Math.floor(rawIn) : 0;
+      const addOut =
+        typeof rawOut === "number" && Number.isFinite(rawOut) && rawOut > 0 ? Math.floor(rawOut) : 0;
       const nextState = member.state === "killed" ? "killed" : p.nextState;
       swarm.members[member.name] = {
         ...member,
         state: nextState,
         activeTurnId: null,
         sessionRef: p.sessionRef !== undefined ? p.sessionRef : member.sessionRef,
+        sessionInputTokens: (member.sessionInputTokens ?? 0) + addIn,
+        pendingCheckpointHandoff: undefined,
         limitedUntilMs: undefined,
         consecutiveFailures: 0,
         turnCount: member.turnCount + 1,

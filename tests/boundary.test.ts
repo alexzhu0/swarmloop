@@ -62,4 +62,13 @@ describe("Architecture Boundary Guard", () => {
       );
     }
   });
+
+  it("worker/pull-worker.ts operates strictly over HTTP without EventSourcedStore coupling", () => {
+    const content = fs.readFileSync(path.join(ROOT, "worker/pull-worker.ts"), "utf8");
+    assert.equal(
+      /\bEventSourcedStore\b|kernel\/store\.ts/.test(content),
+      false,
+      "worker/pull-worker.ts must not import kernel/store.ts or access EventSourcedStore directly",
+    );
+  });
 });

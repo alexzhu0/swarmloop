@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { acpAdapter } from "../adapters/agents/acp.ts";
 import { ProfileRegistry } from "../adapters/agents/registry.ts";
 import { registerScriptHandler } from "../adapters/agents/script.ts";
@@ -13,9 +14,11 @@ import {
   spawnProcess,
 } from "../adapters/agents/types.ts";
 import { startKernelHttpServer } from "../kernel/http.ts";
+import { listReadyMembers } from "../kernel/query.ts";
 import { EventSourcedStore } from "../kernel/store.ts";
 import { SwarmHttpClient } from "../protocol/client.ts";
-import { findOwnershipViolations, matchFileGlob } from "../worker/stop-hooks.ts";
+import { SwarmPullWorker } from "../worker/pull-worker.ts";
+import { findOwnershipViolations, isDoneClaimText, matchFileGlob } from "../worker/stop-hooks.ts";
 import { SwarmSupervisor } from "../worker/supervisor.ts";
 import {
   getWorkspaceChangedFiles,
@@ -1329,6 +1332,616 @@ rl.on("line", (line) => {
       await waitUntil(() => !isProcessAlive(gcPid), 3_000);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("gates mid-turn turn-authenticated action:'post' [done] claims on dirty share/branch worktrees and owns violations without blocking normal progress posts", async () => {
+    // 1. Unit check isDoneClaimText for leading @mentions and instruction false-positive avoidance
+    assert.equal(isDoneClaimText("[done] Finished all tasks"), true);
+    assert.equal(isDoneClaimText("@coordinator [done] ready for merge"), true);
+    assert.equal(isDoneClaimText("@coordinator, @reviewer: [DONE] verified"), true);
+    assert.equal(isDoneClaimText("@coordinator\n[done] committed"), true);
+    assert.equal(
+      isDoneClaimText("@reviewer Confirm multiply.ts and post @coordinator [done] approved."),
+      false,
+    );
+    assert.equal(isDoneClaimText("Still working, not [done] yet"), false);
+
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-post-gate-");
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "swm-pg",
+        title: "Mid-Turn Post Stop-Hook Gate",
+        goal: "Prevent premature @coordinator [done] wakeup",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "script",
+      });
+
+      // Consume coordinator's initial turn so coordinator is idle and waiting
+      const coordClaim = await client.claimJob({ swarmId: "swm-pg", memberName: "coordinator" });
+      assert.ok(coordClaim.job);
+      const coordClient = new SwarmHttpClient({ apiUrl: server.url, token: coordClaim.job.turnToken });
+      await coordClient.action("swm-pg", {
+        action: "add",
+        name: "share-w",
+        profile: "script",
+        workspace: "share",
+        owns: ["src/api/**"],
+        brief: "Implement src/api/feature.ts",
+      });
+      await coordClient.action("swm-pg", {
+        action: "add",
+        name: "branch-w",
+        profile: "script",
+        workspace: "branch",
+        owns: ["src/ui/**"],
+        brief: "Implement src/ui/view.ts",
+      });
+      await coordClient.completeJob(coordClaim.job.jobId, { summary: "Spawned workers" });
+      assert.equal(listReadyMembers(store.getState().swarms["swm-pg"]).includes("coordinator"), false);
+
+      // Claim share-w turn
+      const shareClaim = await client.claimJob({
+        workerId: "w-share",
+        swarmId: "swm-pg",
+        memberName: "share-w",
+      });
+      assert.ok(shareClaim.job);
+      const shareClient = new SwarmHttpClient({ apiUrl: server.url, token: shareClaim.job.turnToken });
+      const shareWs = shareClaim.job.workspacePath;
+
+      // Dirty + out-of-bounds file -> mid-turn "@coordinator [done]" MUST be rejected with 409 STOP_HOOK_REJECTED
+      fs.writeFileSync(path.join(shareWs, "forbidden.ts"), "export const nope = 1;\n", "utf8");
+      await assert.rejects(
+        () =>
+          shareClient.action("swm-pg", {
+            action: "post",
+            body: "@coordinator [done] finished!",
+          }),
+        (err: Error & { code?: string; statusCode?: number }) =>
+          err.statusCode === 409 &&
+          err.code === "STOP_HOOK_REJECTED" &&
+          err.message.includes("DIRTY_WORKTREE") &&
+          err.message.includes("OWNERSHIP_VIOLATION"),
+      );
+      // Coordinator MUST NOT be woken!
+      assert.equal(listReadyMembers(store.getState().swarms["swm-pg"]).includes("coordinator"), false);
+
+      // Regular non-[done] progress/question post mid-turn MUST still succeed
+      const progressRes = await shareClient.action("swm-pg", {
+        action: "post",
+        body: "WIP update: investigating src/api layout (not done yet)",
+      });
+      assert.equal(progressRes.ok, true);
+
+      // Remove forbidden.ts, write owned file WITHOUT committing -> still rejected by DIRTY_WORKTREE
+      fs.rmSync(path.join(shareWs, "forbidden.ts"));
+      fs.mkdirSync(path.join(shareWs, "src", "api"), { recursive: true });
+      fs.writeFileSync(path.join(shareWs, "src", "api", "feature.ts"), "export const ok = true;\n", "utf8");
+      await assert.rejects(
+        () =>
+          shareClient.action("swm-pg", {
+            action: "post",
+            body: "@coordinator [done] ready to review",
+          }),
+        (err: Error & { code?: string; statusCode?: number }) =>
+          err.statusCode === 409 &&
+          err.code === "STOP_HOOK_REJECTED" &&
+          err.message.includes("DIRTY_WORKTREE") &&
+          !err.message.includes("OWNERSHIP_VIOLATION"),
+      );
+      assert.equal(listReadyMembers(store.getState().swarms["swm-pg"]).includes("coordinator"), false);
+
+      // Commit owned file -> mid-turn "@coordinator [done]" now succeeds and wakes @coordinator!
+      git(shareWs, ["add", "src/api/feature.ts"]);
+      git(shareWs, ["commit", "-m", "feat: add owned api feature"]);
+      const donePost = await shareClient.action("swm-pg", {
+        action: "post",
+        body: "@coordinator [done] committed src/api/feature.ts",
+      });
+      assert.equal(donePost.ok, true);
+      assert.equal(listReadyMembers(store.getState().swarms["swm-pg"]).includes("coordinator"), true);
+      await shareClient.completeJob(shareClaim.job.jobId, { summary: "Committed cleanly" });
+
+      // Also verify branch-mode worktree dirty file blocks mid-turn "@coordinator [done]"
+      const branchClaim = await client.claimJob({
+        workerId: "w-branch",
+        swarmId: "swm-pg",
+        memberName: "branch-w",
+      });
+      assert.ok(branchClaim.job);
+      const branchClient = new SwarmHttpClient({ apiUrl: server.url, token: branchClaim.job.turnToken });
+      fs.mkdirSync(path.join(branchClaim.job.workspacePath, "src", "ui"), { recursive: true });
+      fs.writeFileSync(
+        path.join(branchClaim.job.workspacePath, "src", "ui", "view.ts"),
+        "export const ui = 1;\n",
+        "utf8",
+      );
+      await assert.rejects(
+        () =>
+          branchClient.action("swm-pg", {
+            action: "post",
+            body: "@coordinator [done] branch done",
+          }),
+        (err: Error & { code?: string; statusCode?: number }) =>
+          err.statusCode === 409 &&
+          err.code === "STOP_HOOK_REJECTED" &&
+          err.message.includes("DIRTY_WORKTREE"),
+      );
+      git(branchClaim.job.workspacePath, ["add", "src/ui/view.ts"]);
+      git(branchClaim.job.workspacePath, ["commit", "-m", "feat: add ui view"]);
+      const branchDone = await branchClient.action("swm-pg", {
+        action: "post",
+        body: "@coordinator [done] branch committed",
+      });
+      assert.equal(branchDone.ok, true);
+    } finally {
+      await server.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rotates bloated worker sessions end-to-end with Checkpoint Handoff Packet containing brief, progress posts, git state, and unread delta", async () => {
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-rotation-e2e-");
+    const cleanups: Array<() => void> = [];
+    const workerTurns: Array<{
+      turnNo: number;
+      sessionRef: unknown;
+      prompt: string;
+      contextJson: Record<string, unknown>;
+    }> = [];
+    let coordTurns = 0;
+
+    const registry = new ProfileRegistry({
+      "rot-coord": {
+        id: "rot-coord",
+        driver: "script",
+        description: "Rotation Coordinator",
+        config: { handler: "rot-coord" },
+      },
+      "rot-worker": {
+        id: "rot-worker",
+        driver: "script",
+        description: "Rotation Worker",
+        config: { handler: "rot-worker" },
+      },
+    });
+
+    cleanups.push(
+      registerScriptHandler("rot-coord", async (input) => {
+        coordTurns += 1;
+        const client = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+        if (coordTurns === 1) {
+          await client.action(input.swarmId, {
+            action: "add",
+            name: "builder",
+            profile: "rot-worker",
+            workspace: "share",
+            brief: "Build incremental parser module",
+          });
+          return { text: "Spawned @builder for step 1." };
+        }
+        if (coordTurns === 2) {
+          return { text: "@builder proceed to step 2" };
+        }
+        if (coordTurns === 3) {
+          return { text: "@builder proceed to step 3 (post-rotation checkpoint)" };
+        }
+        await client.action(input.swarmId, { action: "kill", name: "builder", merge: true });
+        await client.action(input.swarmId, { action: "complete", summary: "Rotation handoff verified" });
+        return { text: "Completed after session rotation." };
+      }),
+      registerScriptHandler("rot-worker", async (input) => {
+        const turnNo = workerTurns.length + 1;
+        const contextJson = JSON.parse(fs.readFileSync(input.contextFile, "utf8")) as Record<string, unknown>;
+        workerTurns.push({
+          turnNo,
+          sessionRef: input.sessionRef,
+          prompt: input.prompt,
+          contextJson,
+        });
+
+        if (turnNo === 1) {
+          fs.writeFileSync(path.join(input.cwd, "parser.ts"), "export const step = 1;\n", "utf8");
+          git(input.cwd, ["add", "parser.ts"]);
+          git(input.cwd, ["commit", "-m", "feat: parser step 1"]);
+          return {
+            text: "Progress: completed parser step 1. @coordinator",
+            sessionRef: { profile: "rot-worker", sessionId: "sess-old-1" },
+            usage: { inputTokens: 600, outputTokens: 120 },
+          };
+        }
+        if (turnNo === 2) {
+          fs.writeFileSync(path.join(input.cwd, "parser.ts"), "export const step = 2;\n", "utf8");
+          git(input.cwd, ["add", "parser.ts"]);
+          git(input.cwd, ["commit", "-m", "feat: parser step 2"]);
+          return {
+            text: "Progress: completed parser step 2. @coordinator",
+            sessionRef: { profile: "rot-worker", sessionId: "sess-old-1" },
+            usage: { inputTokens: 550, outputTokens: 110 },
+          };
+        }
+        return {
+          text: "@coordinator [done] finished step 3 on fresh rotated session",
+          sessionRef: { profile: "rot-worker", sessionId: "sess-fresh-2" },
+          usage: { inputTokens: 200, outputTokens: 60 },
+        };
+      }),
+    );
+
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+    const supervisor = new SwarmSupervisor({ store, registry, apiUrl: server.url, stallPollMs: 5000 });
+
+    try {
+      supervisor.start();
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+      await client.createSwarm({
+        swarmId: "swm-rot-e2e",
+        title: "Session Compaction Rotation E2E",
+        goal: "Verify automatic session rotation and Checkpoint Handoff Packet",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "rot-coord",
+        limits: { maxSessionInputTokens: 1_000 },
+      });
+
+      await waitUntil(() => store.getState().swarms["swm-rot-e2e"].status === "completed");
+
+      assert.equal(workerTurns.length, 3);
+      // Turn 1: initial (sessionRef=null)
+      assert.equal(workerTurns[0].sessionRef, null);
+      // Turn 2: native_resume with sess-old-1 (600 < 1000)
+      assert.deepEqual(workerTurns[1].sessionRef, { profile: "rot-worker", sessionId: "sess-old-1" });
+      // Turn 3: rotated after 600+550=1150 >= 1000 -> sessionRef cleared to null & Checkpoint Handoff Packet delivered!
+      assert.equal(workerTurns[2].sessionRef, null);
+      assert.match(workerTurns[2].prompt, /CHECKPOINT HANDOFF PACKET/);
+      assert.match(workerTurns[2].prompt, /Build incremental parser module/);
+      assert.match(workerTurns[2].prompt, /completed parser step 1/);
+      assert.match(workerTurns[2].prompt, /completed parser step 2/);
+      assert.match(workerTurns[2].prompt, /Workspace Git State/);
+      assert.match(workerTurns[2].prompt, /proceed to step 3 \(post-rotation checkpoint\)/);
+      assert.ok(workerTurns[2].contextJson.checkpointHandoff);
+
+      const swarm = store.getState().swarms["swm-rot-e2e"];
+      assert.equal(swarm.members.builder.sessionRotationCount, 1);
+      assert.equal(swarm.members.builder.sessionInputTokens, 200);
+      assert.equal(swarm.members.builder.usage.inputTokens, 1_350);
+      assert.equal(swarm.members.builder.sessionRef?.sessionId, "sess-fresh-2");
+    } finally {
+      await supervisor.stop();
+      await server.close();
+      for (const c of cleanups) c();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("runs standalone HTTP SwarmPullWorker end-to-end with heartbeat renewal, lease expiry recovery, and CLI worker process", async () => {
+    const { tmpRoot, repoDir, stateDir } = initTempGitRepo("swarmloop-pull-worker-");
+    const cleanups: Array<() => void> = [];
+    const store = new EventSourcedStore(stateDir);
+    const server = await startKernelHttpServer({ store, host: "127.0.0.1", port: 0 });
+
+    try {
+      const client = new SwarmHttpClient({ apiUrl: server.url });
+
+      // Part A: Heartbeat renewal keeps a slow job (> leaseMs) alive so another worker cannot steal it
+      let slowWorkerStarted = false;
+      let slowWorkerCompleted = false;
+      const registryA = new ProfileRegistry({
+        "pull-slow": {
+          id: "pull-slow",
+          driver: "script",
+          description: "Slow pull job needing heartbeats",
+          config: { handler: "pull-slow-handler" },
+        },
+      });
+      cleanups.push(
+        registerScriptHandler("pull-slow-handler", async (input) => {
+          slowWorkerStarted = true;
+          await new Promise((r) => setTimeout(r, 1_550));
+          const tc = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+          await tc.action(input.swarmId, { action: "complete", summary: "Completed with live heartbeats" });
+          slowWorkerCompleted = true;
+          return { text: "Slow job finished cleanly" };
+        }),
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-hb",
+        title: "Pull Worker Heartbeat",
+        goal: "Keep job alive via HTTP heartbeat",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "pull-slow",
+      });
+
+      const workerHb = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryA,
+        workerId: "pw-hb-1",
+        stateDir: path.join(tmpRoot, "pw-hb-1"),
+        swarmId: "swm-pull-hb",
+        leaseMs: 1_000,
+        heartbeatIntervalMs: 250,
+        pollIntervalMs: 30,
+      });
+
+      const workerRival = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryA,
+        workerId: "pw-rival",
+        stateDir: path.join(tmpRoot, "pw-rival"),
+        swarmId: "swm-pull-hb",
+        leaseMs: 1_000,
+        heartbeatIntervalMs: 300,
+        pollIntervalMs: 80,
+      });
+
+      workerHb.start();
+      await waitUntil(() => slowWorkerStarted, 3_000);
+      // Start rival worker while pw-hb-1 is still running beyond initial 1000ms lease
+      workerRival.start();
+      await waitUntil(
+        () =>
+          store.getState().swarms["swm-pull-hb"].status === "completed" &&
+          workerHb.getStats().completed === 1,
+        6_000,
+      );
+      const rivalClaims = workerRival.getStats().claimed;
+      const hbStats = workerHb.getStats();
+      await workerHb.stop();
+      await workerRival.stop();
+
+      assert.equal(slowWorkerCompleted, true);
+      assert.equal(hbStats.claimed, 1);
+      assert.equal(hbStats.completed, 1);
+      assert.ok(hbStats.heartbeatsSent >= 3, `expected >= 3 heartbeats, got ${hbStats.heartbeatsSent}`);
+      assert.equal(rivalClaims, 0, "rival worker must not steal a heartbeated lease");
+
+      // Part B: Lease expiry recovery + lease-loss abort on stale heartbeat
+      let stalledAttempts = 0;
+      let stalledAborted = false;
+      let recoveredByW2 = false;
+      const registryB = new ProfileRegistry({
+        "pull-stall": {
+          id: "pull-stall",
+          driver: "script",
+          description: "Stall handler for worker-1",
+          config: { handler: "pull-stall-w1" },
+        },
+      });
+      const registryB2 = new ProfileRegistry({
+        "pull-stall": {
+          id: "pull-stall",
+          driver: "script",
+          description: "Healthy handler for worker-2",
+          config: { handler: "pull-recover-w2" },
+        },
+      });
+      cleanups.push(
+        registerScriptHandler("pull-stall-w1", async (input) => {
+          stalledAttempts += 1;
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 10_000);
+            t.unref?.();
+            input.signal?.addEventListener(
+              "abort",
+              () => {
+                stalledAborted = true;
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return { text: "Should never complete" };
+        }),
+        registerScriptHandler("pull-recover-w2", async (input) => {
+          recoveredByW2 = true;
+          const tc = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+          await tc.action(input.swarmId, { action: "complete", summary: "Recovered by pull-worker-2" });
+          return { text: "Recovered cleanly" };
+        }),
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-expire",
+        title: "Pull Worker Lease Expiry Recovery",
+        goal: "Recover expired lease automatically over HTTP",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "pull-stall",
+      });
+
+      const stalledWorker = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryB,
+        workerId: "pw-stalled-1",
+        stateDir: path.join(tmpRoot, "pw-stalled-1"),
+        swarmId: "swm-pull-expire",
+        maxConcurrentJobs: 1,
+        leaseMs: 1_000,
+        heartbeatIntervalMs: 1_300, // slower than 1000ms lease -> lease expires, then stale heartbeat sees 404 and aborts!
+        pollIntervalMs: 40,
+      });
+      const recoveryWorker = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryB2,
+        workerId: "pw-recovery-2",
+        stateDir: path.join(tmpRoot, "pw-recovery-2"),
+        swarmId: "swm-pull-expire",
+        leaseMs: 5_000,
+        heartbeatIntervalMs: 1_000,
+        pollIntervalMs: 60,
+      });
+
+      stalledWorker.start();
+      await waitUntil(() => stalledAttempts === 1, 3_000);
+      // Start recoveryWorker — it will poll, expire pw-stalled-1's 1s lease, reclaim the rewound turn, and complete!
+      recoveryWorker.start();
+      await waitUntil(
+        () =>
+          store.getState().swarms["swm-pull-expire"].status === "completed" &&
+          recoveryWorker.getStats().completed === 1 &&
+          stalledAborted,
+        6_000,
+      );
+
+      const recStats = recoveryWorker.getStats();
+      const stalledStats = stalledWorker.getStats();
+      await stalledWorker.stop();
+      await recoveryWorker.stop();
+
+      assert.equal(recoveredByW2, true);
+      assert.equal(recStats.claimed, 1);
+      assert.equal(recStats.completed, 1);
+      assert.equal(stalledAborted, true, "stalled worker must abort local execution on lease loss");
+      assert.ok(stalledStats.leaseLosses >= 1, `expected leaseLosses >= 1, got ${stalledStats.leaseLosses}`);
+      const expiredSwarm = store.getState().swarms["swm-pull-expire"];
+      assert.ok(
+        Object.values(expiredSwarm.turns).some((t) => t.status === "failed" && t.error === "lease_expired"),
+        "expected first turn to fail with lease_expired",
+      );
+
+      // Part B2: Pull worker /v1/jobs/:id/fail retry on transient error (rate_limit) + recovery
+      let flakyHits = 0;
+      const registryFlaky = new ProfileRegistry({
+        "pull-flaky": {
+          id: "pull-flaky",
+          driver: "script",
+          description: "Rate-limited once then succeeds",
+          config: { handler: "pull-flaky-handler" },
+        },
+      });
+      cleanups.push(
+        registerScriptHandler("pull-flaky-handler", async (input) => {
+          flakyHits += 1;
+          if (flakyHits === 1) {
+            return {
+              text: "",
+              error: "HTTP 429 Too Many Requests",
+              errorKind: "rate_limit",
+              retryAfterMs: 120,
+            };
+          }
+          const tc = new SwarmHttpClient({ apiUrl: input.apiUrl, token: input.turnToken });
+          await tc.action(input.swarmId, { action: "complete", summary: "Recovered after /fail cooldown" });
+          return { text: "Recovered after 429" };
+        }),
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-fail",
+        title: "Pull Worker Fail & Retry",
+        goal: "Verify /v1/jobs/:id/fail cooldown and recovery",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "pull-flaky",
+      });
+
+      const flakyWorker = new SwarmPullWorker({
+        apiUrl: server.url,
+        registry: registryFlaky,
+        workerId: "pw-flaky-1",
+        stateDir: path.join(tmpRoot, "pw-flaky-1"),
+        swarmId: "swm-pull-fail",
+        leaseMs: 5_000,
+        heartbeatIntervalMs: 1_000,
+        pollIntervalMs: 40,
+      });
+      flakyWorker.start();
+      await waitUntil(
+        () =>
+          store.getState().swarms["swm-pull-fail"].status === "completed" &&
+          flakyWorker.getStats().completed === 1,
+        6_000,
+      );
+      const flakyStats = flakyWorker.getStats();
+      await flakyWorker.stop();
+      assert.equal(flakyHits, 2);
+      assert.equal(flakyStats.failed, 1);
+      assert.equal(flakyStats.completed, 1);
+
+      // Part C: Real CLI child process `swarmloop worker --api <url>` executes a command profile strictly over HTTP
+      const cliProfilesPath = path.join(tmpRoot, "cli-profiles.json");
+      const cliAgentScript = path.join(tmpRoot, "cli-agent.mjs");
+      fs.writeFileSync(
+        cliAgentScript,
+        `console.log("CLI pull worker done\\n\`\`\`swarmloop\\n" + JSON.stringify({ complete: "Completed by CLI pull-worker" }) + "\\n\`\`\`");\n`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        cliProfilesPath,
+        JSON.stringify({
+          "cli-cmd": {
+            id: "cli-cmd",
+            driver: "command",
+            description: "CLI pull worker command profile",
+            command: [process.execPath, cliAgentScript],
+          },
+        }),
+        "utf8",
+      );
+
+      await client.createSwarm({
+        swarmId: "swm-pull-cli",
+        title: "CLI Pull Worker E2E",
+        goal: "Verify swarmloop worker CLI subprocess",
+        rootWorkspace: repoDir,
+        coordinatorProfile: "cli-cmd",
+      });
+
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+      const cliBin = path.join(repoRoot, "bin", "swarmloop.ts");
+      const cliChild = spawn(
+        process.execPath,
+        [
+          cliBin,
+          "worker",
+          "--api",
+          server.url,
+          "--worker-id",
+          "cli-worker-1",
+          "--swarm",
+          "swm-pull-cli",
+          "--profile",
+          "cli-cmd",
+          "--profiles",
+          cliProfilesPath,
+          "--state-dir",
+          path.join(tmpRoot, "cli-worker-state"),
+          "--poll-ms",
+          "50",
+          "--lease-ms",
+          "5000",
+          "--heartbeat-ms",
+          "1000",
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+
+      try {
+        await waitUntil(() => store.getState().swarms["swm-pull-cli"].status === "completed", 8_000);
+        assert.equal(store.getState().swarms["swm-pull-cli"].status, "completed");
+      } finally {
+        cliChild.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => {
+            cliChild.kill("SIGKILL");
+            resolve();
+          }, 2_000);
+          t.unref?.();
+          cliChild.once("exit", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+      }
+    } finally {
+      await server.close();
+      for (const c of cleanups) c();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

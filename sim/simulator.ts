@@ -41,6 +41,7 @@ export interface SimulationStats {
   leaseExpirations: number;
   rateLimitRewinds: number;
   failovers: number;
+  sessionRotations: number;
   crashRestarts: number;
   replayChecks: number;
 }
@@ -89,6 +90,7 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
     leaseExpirations: 0,
     rateLimitRewinds: 0,
     failovers: 0,
+    sessionRotations: 0,
     crashRestarts: 0,
     replayChecks: 0,
   };
@@ -134,6 +136,9 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
           if (ev.type === "MemberModelSwitched" && ev.payload.actor === "kernel") {
             stats.failovers += 1;
           }
+          if (ev.type === "MemberSessionRotated") {
+            stats.sessionRotations += 1;
+          }
         }
       }
       assertAllInvariants(state, nowMs, shadow, stepLabel, cmd.swarmId);
@@ -157,6 +162,7 @@ export function runDeterministicSimulation(config: SimulationConfig): Simulation
             maxPairPingPong: prng.int(2, 4),
             maxTotalTurns: 50_000,
             stallGraceMs: 500,
+            maxSessionInputTokens: prng.int(600, 1_800),
           },
         },
         `e${epochIdx}-init-${i}`,

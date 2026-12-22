@@ -122,6 +122,9 @@ function computeHandoffMode(
   if (member.previousProfile && member.previousProfile !== member.profile) {
     return "portable_handoff";
   }
+  if (member.pendingCheckpointHandoff) {
+    return "checkpoint_handoff";
+  }
   if (member.sessionRef && member.sessionRef.profile === member.profile) {
     return "native_resume";
   }
@@ -175,9 +178,19 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
         );
       }
       const limits: SwarmLimits = {
-        ...DEFAULT_SWARM_LIMITS,
-        ...(command.limits ?? {}),
+        maxCausalHops: command.limits?.maxCausalHops ?? DEFAULT_SWARM_LIMITS.maxCausalHops,
+        maxPairPingPong: command.limits?.maxPairPingPong ?? DEFAULT_SWARM_LIMITS.maxPairPingPong,
+        maxTotalTurns: command.limits?.maxTotalTurns ?? DEFAULT_SWARM_LIMITS.maxTotalTurns,
+        stallGraceMs: command.limits?.stallGraceMs ?? DEFAULT_SWARM_LIMITS.stallGraceMs,
+        maxSessionInputTokens:
+          command.limits?.maxSessionInputTokens ?? DEFAULT_SWARM_LIMITS.maxSessionInputTokens,
       };
+      if (!Number.isFinite(limits.maxSessionInputTokens) || limits.maxSessionInputTokens < 1) {
+        throw new KernelDecisionError(
+          "INVALID_INPUT",
+          "Limit 'maxSessionInputTokens' must be a positive number.",
+        );
+      }
       const events: LedgerEvent[] = [];
       events.push(
         make("SwarmCreated", {
@@ -346,6 +359,8 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           boardCursor: boardOffsetBeforeBrief,
           activeTurnId: null,
           sessionRef: null,
+          sessionInputTokens: 0,
+          sessionRotationCount: 0,
           createdAtMs: meta.nowMs,
           turnCount: 0,
           usage: { inputTokens: 0, outputTokens: 0 },
@@ -974,10 +989,11 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       if (turn.status !== "claimed") {
         return [];
       }
+      const member = swarm.members[command.memberName];
       const hasOpenCardForMember = Object.values(swarm.cards).some(
         (c) => c.status === "open" && c.memberName === command.memberName,
       );
-      return [
+      const events: LedgerEvent[] = [
         make("TurnCompleted", {
           turnId: command.turnId,
           memberName: command.memberName,
@@ -987,6 +1003,46 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           nextState: hasOpenCardForMember ? "blocked_on_human" : "waiting",
         }),
       ];
+
+      const maxSessionInputTokens =
+        swarm.limits.maxSessionInputTokens ?? DEFAULT_SWARM_LIMITS.maxSessionInputTokens;
+      if (member && member.state !== "killed" && maxSessionInputTokens > 0) {
+        const rawIn = command.usage?.inputTokens;
+        const addIn =
+          typeof rawIn === "number" && Number.isFinite(rawIn) && rawIn > 0 ? Math.floor(rawIn) : 0;
+        const nextSessionInputTokens = (member.sessionInputTokens ?? 0) + addIn;
+        if (nextSessionInputTokens >= maxSessionInputTokens) {
+          const previousSessionRef =
+            command.sessionRef !== undefined ? command.sessionRef : member.sessionRef;
+          events.push(
+            make("MemberSessionRotated", {
+              memberName: member.name,
+              previousSessionRef,
+              sessionInputTokens: nextSessionInputTokens,
+              maxSessionInputTokens,
+              reason: "session_token_limit",
+              turnId: command.turnId,
+            }),
+          );
+          if (swarm.status === "active") {
+            const noticePost: BoardPost = {
+              seq: nextBoardSeq(swarm, 0),
+              postId: nextId(meta.idSeed, "rotate", 1),
+              timestampMs: meta.nowMs,
+              author: "kernel",
+              trustTier: "coordinator",
+              kind: "system_notice",
+              channel: "main",
+              body: `[SESSION ROTATED] @${member.name} reached ${nextSessionInputTokens}/${maxSessionInputTokens} session input tokens; session cleared for fresh Checkpoint Handoff on next turn.`,
+              mentions: [],
+              causalHop: 0,
+            };
+            events.push(make("BoardPosted", { post: noticePost }));
+          }
+        }
+      }
+
+      return events;
     }
 
     case "FailTurn": {

@@ -1171,4 +1171,176 @@ describe("Pure Event-Sourced Swarm Kernel", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("rotates bloated member sessions deterministically via MemberSessionRotated and switches next turn to checkpoint_handoff", () => {
+    let st = createInitialStoreState();
+    const allEvents: LedgerEvent[] = [];
+    const step = (cmd: KernelCommand, nowMs: number, seed: string) => {
+      const res = runPure(st, cmd, nowMs, seed);
+      st = res.state;
+      allEvents.push(...res.events);
+      return res.events;
+    };
+
+    step(
+      {
+        type: "CreateSwarm",
+        swarmId: "s-rot",
+        title: "Session Rotation",
+        goal: "Test compaction rotation",
+        rootWorkspace: "/tmp/repo",
+        coordinatorProfile: "prof-a",
+        limits: { maxSessionInputTokens: 1_000 },
+      },
+      1_000,
+      "c1",
+    );
+    assert.equal(st.swarms["s-rot"].limits.maxSessionInputTokens, 1_000);
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionInputTokens, 0);
+
+    // Turn 1: 600 input tokens -> below threshold (no rotation)
+    const c1 = step(
+      { type: "ClaimNextTurn", swarmId: "s-rot", memberName: "coordinator", turnTokenHash: "h1" },
+      1_010,
+      "t1",
+    );
+    const t1 = c1.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(t1.type, "TurnClaimed");
+    assert.equal(t1.payload.turn.handoffMode, "initial");
+
+    const d1 = step(
+      {
+        type: "CompleteTurn",
+        swarmId: "s-rot",
+        turnId: t1.payload.turn.turnId,
+        memberName: "coordinator",
+        sessionRef: { profile: "prof-a", sessionId: "sess-1" },
+        usage: { inputTokens: 600, outputTokens: 100 },
+      },
+      1_020,
+      "d1",
+    );
+    assert.equal(d1.some((e) => e.type === "MemberSessionRotated"), false);
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionInputTokens, 600);
+    assert.equal(st.swarms["s-rot"].members.coordinator.usage.inputTokens, 600);
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionRef?.sessionId, "sess-1");
+
+    // Turn 2: resumes natively, adds 500 input tokens -> crosses 1_000 -> rotates!
+    step(
+      { type: "PostMessage", swarmId: "s-rot", actor: "human", body: "@coordinator continue step 2" },
+      1_030,
+      "p2",
+    );
+    const c2 = step(
+      { type: "ClaimNextTurn", swarmId: "s-rot", memberName: "coordinator", turnTokenHash: "h2" },
+      1_040,
+      "t2",
+    );
+    const t2 = c2.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(t2.type, "TurnClaimed");
+    assert.equal(t2.payload.turn.handoffMode, "native_resume");
+
+    const d2 = step(
+      {
+        type: "CompleteTurn",
+        swarmId: "s-rot",
+        turnId: t2.payload.turn.turnId,
+        memberName: "coordinator",
+        sessionRef: { profile: "prof-a", sessionId: "sess-1" },
+        usage: { inputTokens: 500, outputTokens: 80 },
+      },
+      1_050,
+      "d2",
+    );
+    const rotEv = d2.find((e) => e.type === "MemberSessionRotated");
+    assert.ok(rotEv && rotEv.type === "MemberSessionRotated");
+    assert.equal(rotEv.payload.sessionInputTokens, 1_100);
+    assert.equal(rotEv.payload.maxSessionInputTokens, 1_000);
+    assert.equal(rotEv.payload.previousSessionRef?.sessionId, "sess-1");
+
+    const coordAfterRot = st.swarms["s-rot"].members.coordinator;
+    assert.equal(coordAfterRot.sessionRef, null);
+    assert.equal(coordAfterRot.sessionInputTokens, 0);
+    assert.equal(coordAfterRot.sessionRotationCount, 1);
+    assert.equal(coordAfterRot.pendingCheckpointHandoff, true);
+    assert.equal(coordAfterRot.usage.inputTokens, 1_100);
+
+    // Turn 3: claims with checkpoint_handoff, then FAILS transiently -> retry Turn 4 MUST preserve checkpoint_handoff!
+    step(
+      { type: "PostMessage", swarmId: "s-rot", actor: "human", body: "@coordinator step 3 after rotation" },
+      1_060,
+      "p3",
+    );
+    const c3 = step(
+      { type: "ClaimNextTurn", swarmId: "s-rot", memberName: "coordinator", turnTokenHash: "h3" },
+      1_070,
+      "t3",
+    );
+    const t3 = c3.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(t3.type, "TurnClaimed");
+    assert.equal(t3.payload.turn.handoffMode, "checkpoint_handoff");
+
+    step(
+      {
+        type: "FailTurn",
+        swarmId: "s-rot",
+        turnId: t3.payload.turn.turnId,
+        memberName: "coordinator",
+        error: "transient_timeout",
+        errorKind: "timeout",
+        resetState: "waiting",
+        rewindCursor: true,
+      },
+      1_080,
+      "f3",
+    );
+
+    const c4 = step(
+      { type: "ClaimNextTurn", swarmId: "s-rot", memberName: "coordinator", turnTokenHash: "h4" },
+      1_090,
+      "t4",
+    );
+    const t4 = c4.find((e) => e.type === "TurnClaimed")!;
+    assert.equal(t4.type, "TurnClaimed");
+    assert.equal(t4.payload.turn.handoffMode, "checkpoint_handoff");
+
+    step(
+      {
+        type: "CompleteTurn",
+        swarmId: "s-rot",
+        turnId: t4.payload.turn.turnId,
+        memberName: "coordinator",
+        sessionRef: { profile: "prof-a", sessionId: "sess-2" },
+        usage: { inputTokens: 250, outputTokens: 50 },
+      },
+      1_100,
+      "d4",
+    );
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionRef?.sessionId, "sess-2");
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionInputTokens, 250);
+    assert.equal(st.swarms["s-rot"].members.coordinator.pendingCheckpointHandoff, undefined);
+    assert.equal(st.swarms["s-rot"].members.coordinator.usage.inputTokens, 1_350);
+
+    // Cross-profile switch resets sessionInputTokens to 0
+    step(
+      {
+        type: "SwitchModel",
+        swarmId: "s-rot",
+        actor: "human",
+        targetName: "coordinator",
+        profile: "prof-b",
+        reason: "switch after fresh session",
+      },
+      1_110,
+      "sw1",
+    );
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionInputTokens, 0);
+    assert.equal(st.swarms["s-rot"].members.coordinator.sessionRef, null);
+
+    // explainWhy includes [ROTATE] and full event replay matches live state
+    const whyText = explainWhy(st.swarms["s-rot"], allEvents);
+    assert.match(whyText, /\[ROTATE\] @coordinator session rotated \(1100\/1000 input tokens/);
+    const replayed = replayLedger(createInitialStoreState(), allEvents);
+    assert.deepEqual(replayed, st);
+  });
 });

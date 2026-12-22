@@ -17,9 +17,11 @@ import {
   type LedgerEvent,
   type MemberState,
   type SessionRef,
+  type SwarmLimits,
   type SwarmState,
   type TokenUsage,
   type TurnErrorKind,
+  type TurnRecord,
   type WorkspaceMode,
 } from "./types.ts";
 import {
@@ -41,7 +43,7 @@ import {
   teardownWorkspaceAsync,
   WorkspaceError,
 } from "../workspace/git-worktree.ts";
-import { evaluateTurnStopHooks } from "../worker/stop-hooks.ts";
+import { evaluateTurnStopHooks, isDoneClaimText } from "../worker/stop-hooks.ts";
 
 export interface ProfileSummary {
   id: string;
@@ -113,6 +115,94 @@ function postMergeGateHandoff(
     body,
     kind: "system_notice",
   });
+}
+
+function sendStopHookRejection(
+  res: ServerResponse,
+  violations: ReturnType<typeof evaluateTurnStopHooks>["violations"],
+): void {
+  const msg = violations.map((v) => `[${v.code}] ${v.message}`).join(" | ");
+  sendJson(res, 409, {
+    ok: false,
+    error: {
+      code: "STOP_HOOK_REJECTED",
+      message: msg,
+      details: { violations },
+    },
+  });
+}
+
+function enforceStopHooksOrSend409(
+  res: ServerResponse,
+  params: {
+    swarm: SwarmState;
+    member: MemberState;
+    turn: TurnRecord;
+    claimsDone: boolean;
+  },
+): boolean {
+  const { swarm, member, turn, claimsDone } = params;
+  if (member.state === "killed" || swarm.status !== "active") {
+    return true;
+  }
+  const hasOpenApprovalCard = Object.values(swarm.cards).some(
+    (c) => c.status === "open" && c.memberName === member.name,
+  );
+  const hookEval = evaluateTurnStopHooks({
+    swarm,
+    member,
+    turn,
+    claimsDone,
+    hasOpenApprovalCard,
+  });
+  if (!hookEval.ok) {
+    sendStopHookRejection(res, hookEval.violations);
+    return false;
+  }
+  return true;
+}
+
+function parseOptionalUsage(raw: unknown): TokenUsage | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) {
+    throw new ValidationError("Field 'usage' must be an object.");
+  }
+  const inRaw = raw.inputTokens;
+  const outRaw = raw.outputTokens;
+  const costRaw = raw.costUsd;
+  if (inRaw !== undefined && (typeof inRaw !== "number" || !Number.isFinite(inRaw) || inRaw < 0)) {
+    throw new ValidationError("Field 'usage.inputTokens' must be a non-negative number.");
+  }
+  if (outRaw !== undefined && (typeof outRaw !== "number" || !Number.isFinite(outRaw) || outRaw < 0)) {
+    throw new ValidationError("Field 'usage.outputTokens' must be a non-negative number.");
+  }
+  if (costRaw !== undefined && (typeof costRaw !== "number" || !Number.isFinite(costRaw) || costRaw < 0)) {
+    throw new ValidationError("Field 'usage.costUsd' must be a non-negative number.");
+  }
+  return {
+    inputTokens: inRaw !== undefined ? Math.floor(inRaw) : 0,
+    outputTokens: outRaw !== undefined ? Math.floor(outRaw) : 0,
+    ...(costRaw !== undefined ? { costUsd: costRaw } : {}),
+  };
+}
+
+function parseOptionalLimits(raw: unknown): Partial<SwarmLimits> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) {
+    throw new ValidationError("Field 'limits' must be an object.");
+  }
+  const parsed: Partial<SwarmLimits> = {};
+  const maxCausalHops = optionalPositiveInt(raw, "maxCausalHops");
+  if (maxCausalHops !== undefined) parsed.maxCausalHops = maxCausalHops;
+  const maxPairPingPong = optionalPositiveInt(raw, "maxPairPingPong");
+  if (maxPairPingPong !== undefined) parsed.maxPairPingPong = maxPairPingPong;
+  const maxTotalTurns = optionalPositiveInt(raw, "maxTotalTurns");
+  if (maxTotalTurns !== undefined) parsed.maxTotalTurns = maxTotalTurns;
+  const stallGraceMs = optionalPositiveInt(raw, "stallGraceMs");
+  if (stallGraceMs !== undefined) parsed.stallGraceMs = stallGraceMs;
+  const maxSessionInputTokens = optionalPositiveInt(raw, "maxSessionInputTokens");
+  if (maxSessionInputTokens !== undefined) parsed.maxSessionInputTokens = maxSessionInputTokens;
+  return parsed;
 }
 
 function verifyJobAuth(
@@ -279,6 +369,7 @@ export async function startKernelHttpServer(
         const coordinatorModel = optionalString(body, "coordinatorModel");
         const verifyCommand = optionalString(body, "verifyCommand");
         const initialMessage = optionalString(body, "initialMessage");
+        const limits = parseOptionalLimits(body.limits);
         const idempotencyKey = optionalString(body, "idempotencyKey");
 
         store.dispatch(
@@ -291,6 +382,7 @@ export async function startKernelHttpServer(
             coordinatorProfile,
             coordinatorModel,
             verifyCommand,
+            limits,
             initialMessage,
           },
           { idempotencyKey },
@@ -378,12 +470,15 @@ export async function startKernelHttpServer(
                 turnId: turn.turnId,
                 swarmId: sw.swarmId,
                 memberName: member.name,
+                role: member.role,
                 profile: member.profile,
                 model: member.model,
                 workspaceMode: member.workspaceMode,
                 workspacePath: member.workspacePath,
                 branchName: member.branchName,
                 owns: member.owns,
+                sessionRef: member.sessionRef,
+                sessionRotationCount: member.sessionRotationCount ?? 0,
                 turnToken,
                 leaseExpiresAtMs: turn.leaseExpiresAtMs ?? nowMs + leaseMs,
                 handoffMode: turn.handoffMode,
@@ -449,35 +544,20 @@ export async function startKernelHttpServer(
             : isRecord(body.sessionRef)
               ? (body.sessionRef as unknown as SessionRef)
               : undefined;
-        const usage = isRecord(body.usage) ? (body.usage as unknown as TokenUsage) : undefined;
-        if (found.member.state !== "killed" && found.swarm.status === "active") {
-          const hasOpenApprovalCard = Object.values(found.swarm.cards).some(
-            (c) => c.status === "open" && c.memberName === found.member.name,
-          );
-          const authoredDonePost = found.swarm.board.some(
-            (p) => p.triggerTurnId === found.turn.turnId && /^\[done\]/i.test(p.body.trim()),
-          );
-          const claimsDone =
-            authoredDonePost || Boolean(summary && /^\[done\]/i.test(summary.trim()));
-          const hookEval = evaluateTurnStopHooks({
+        const usage = parseOptionalUsage(body.usage);
+        const authoredDonePost = found.swarm.board.some(
+          (p) => p.triggerTurnId === found.turn.turnId && isDoneClaimText(p.body),
+        );
+        const claimsDone = authoredDonePost || Boolean(summary && isDoneClaimText(summary));
+        if (
+          !enforceStopHooksOrSend409(res, {
             swarm: found.swarm,
             member: found.member,
             turn: found.turn,
             claimsDone,
-            hasOpenApprovalCard,
-          });
-          if (!hookEval.ok) {
-            const msg = hookEval.violations.map((v) => `[${v.code}] ${v.message}`).join(" | ");
-            sendJson(res, 409, {
-              ok: false,
-              error: {
-                code: "STOP_HOOK_REJECTED",
-                message: msg,
-                details: { violations: hookEval.violations },
-              },
-            });
-            return;
-          }
+          })
+        ) {
+          return;
         }
         const events = store.dispatch({
           type: "CompleteTurn",
@@ -890,6 +970,22 @@ export async function startKernelHttpServer(
             const text = requireString(body, "body");
             const channel = optionalString(body, "channel");
             const explicitMentions = optionalStringArray(body, "mentions");
+            if (auth.isTurnAuthenticated && auth.turnId && isDoneClaimText(text)) {
+              const turn = swarm.turns[auth.turnId];
+              const member = swarm.members[auth.actor];
+              if (
+                turn &&
+                member &&
+                !enforceStopHooksOrSend409(res, {
+                  swarm,
+                  member,
+                  turn,
+                  claimsDone: true,
+                })
+              ) {
+                return;
+              }
+            }
             const events = store.dispatch(
               {
                 type: "PostMessage",
@@ -1203,29 +1299,17 @@ export async function startKernelHttpServer(
             if (auth.isTurnAuthenticated && auth.turnId) {
               const turn = swarm.turns[auth.turnId];
               const member = swarm.members[auth.actor];
-              if (turn && member && member.state !== "killed") {
-                const hasOpenApprovalCard = Object.values(swarm.cards).some(
-                  (c) => c.status === "open" && c.memberName === member.name,
-                );
-                const hookEval = evaluateTurnStopHooks({
+              if (
+                turn &&
+                member &&
+                !enforceStopHooksOrSend409(res, {
                   swarm,
                   member,
                   turn,
                   claimsDone: true,
-                  hasOpenApprovalCard,
-                });
-                if (!hookEval.ok) {
-                  const msg = hookEval.violations.map((v) => `[${v.code}] ${v.message}`).join(" | ");
-                  sendJson(res, 409, {
-                    ok: false,
-                    error: {
-                      code: "STOP_HOOK_REJECTED",
-                      message: msg,
-                      details: { violations: hookEval.violations },
-                    },
-                  });
-                  return;
-                }
+                })
+              ) {
+                return;
               }
             }
             const events = store.dispatch(

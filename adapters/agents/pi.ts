@@ -36,9 +36,13 @@ export function buildPiInvocation(
   options?: { pathEnv?: string; fallbackPaths?: string[] },
 ): PiInvocation {
   const sessionsDir = path.join(path.resolve(input.stateDir), "sessions");
+  const rotationSuffix =
+    input.sessionRotationCount && input.sessionRotationCount > 0
+      ? `--r${input.sessionRotationCount}`
+      : "";
   const sessionFile =
     input.sessionRef?.sessionFile ??
-    path.join(sessionsDir, `${input.swarmId}--${input.memberName}.pi.jsonl`);
+    path.join(sessionsDir, `${input.swarmId}--${input.memberName}${rotationSuffix}.pi.jsonl`);
 
   const program = resolvePiProgram(input.profile.program, {
     pathEnv: options?.pathEnv ?? input.profile.env?.PATH,
@@ -124,11 +128,15 @@ export const piAdapter: AgentAdapter = {
       };
     }
 
+    const rotationSuffix =
+      input.sessionRotationCount && input.sessionRotationCount > 0
+        ? `--r${input.sessionRotationCount}`
+        : "";
     return {
       text: res.stdout,
       sessionRef: {
         profile: input.profile.id,
-        sessionId: `${input.swarmId}--${input.memberName}`,
+        sessionId: `${input.swarmId}--${input.memberName}${rotationSuffix}`,
         sessionFile: invocation.sessionFile,
       },
     };

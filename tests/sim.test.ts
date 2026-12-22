@@ -19,6 +19,7 @@ describe("Deterministic Seeded Fault-Injection Simulator", () => {
     assert.ok(stats.leaseExpirations > 100, "expected lease expirations to be exercised");
     assert.ok(stats.rateLimitRewinds > 100, "expected rate-limit cursor rewinds to be exercised");
     assert.ok(stats.failovers > 50, "expected cross-profile failovers to be exercised");
+    assert.ok(stats.sessionRotations > 20, "expected session compaction rotations to be exercised");
     assert.ok(stats.circuitBreakerTrips > 0, "expected circuit breakers to be exercised");
     assert.ok(stats.crashRestarts >= 20, "expected simulated crash restarts to be exercised");
     assert.ok(stats.replayChecks >= 40, "expected full JSONL crash-replay checks to be exercised");

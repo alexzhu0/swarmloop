@@ -67,6 +67,16 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       preparePiSessionFile(inv);
       assert.equal(fs.existsSync(inv.sessionFile), true);
       assert.equal(fs.readFileSync(inv.sessionFile, "utf8"), '{"role":"assistant","text":"prior"}\n');
+
+      // After session compaction rotation (sessionRotationCount=2), Pi opens a fresh suffixed session file
+      const rotatedInput = makeBaseTurnInput(tmpDir);
+      rotatedInput.sessionRef = null;
+      rotatedInput.sessionRotationCount = 2;
+      const rotatedInv = buildPiInvocation(rotatedInput);
+      assert.equal(
+        rotatedInv.sessionFile,
+        path.join(tmpDir, "sessions", "swm-x--coder-1--r2.pi.jsonl"),
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -140,6 +150,14 @@ describe("Cross-Architecture Adapters, Pi Extension, MCP & Protocol", () => {
       "swarmloop-swm-x-coder-1",
       "--message",
     ]);
+
+    // Rotated OpenClaw session uses a fresh suffixed --session-id
+    const rotatedBase = makeBaseTurnInput("/tmp/state");
+    rotatedBase.profile = DEFAULT_PROFILES.openclaw;
+    rotatedBase.sessionRef = null;
+    rotatedBase.sessionRotationCount = 1;
+    const rotatedOc = buildOpenClawInvocation(rotatedBase);
+    assert.equal(rotatedOc.sessionId, "swarmloop-swm-x-coder-1-r1");
 
     // Model + JSON + gateway override (local: false)
     base.model = "openai/gpt-5";

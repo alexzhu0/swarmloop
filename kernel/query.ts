@@ -158,6 +158,11 @@ export function explainWhy(
           `  ${ts} [MODEL] ${ev.payload.actor} switched @${ev.payload.memberName} -> ${ev.payload.profile}${ev.payload.model ? `/${ev.payload.model}` : ""}`,
         );
         break;
+      case "MemberSessionRotated":
+        lines.push(
+          `  ${ts} [ROTATE] @${ev.payload.memberName} session rotated (${ev.payload.sessionInputTokens}/${ev.payload.maxSessionInputTokens} input tokens, reason=${ev.payload.reason})`,
+        );
+        break;
       case "MemberKilled":
         lines.push(`  ${ts} [KILL] ${ev.payload.actor} killed @${ev.payload.memberName}`);
         break;

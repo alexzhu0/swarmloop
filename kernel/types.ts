@@ -34,7 +34,8 @@ export type HandoffMode =
   | "initial"
   | "native_resume"
   | "portable_handoff"
-  | "same_profile_fork";
+  | "same_profile_fork"
+  | "checkpoint_handoff";
 
 export type CircuitBreakerReason =
   | "max_causal_hops"
@@ -88,6 +89,9 @@ export interface MemberState {
   boardCursor: number;
   activeTurnId: string | null;
   sessionRef: SessionRef | null;
+  sessionInputTokens: number;
+  sessionRotationCount?: number;
+  pendingCheckpointHandoff?: boolean;
   limitedUntilMs?: number;
   consecutiveFailures?: number;
   createdAtMs: number;
@@ -171,6 +175,7 @@ export interface SwarmLimits {
   maxPairPingPong: number;
   maxTotalTurns: number;
   stallGraceMs: number;
+  maxSessionInputTokens: number;
 }
 
 export const DEFAULT_SWARM_LIMITS: SwarmLimits = {
@@ -178,6 +183,7 @@ export const DEFAULT_SWARM_LIMITS: SwarmLimits = {
   maxPairPingPong: 3,
   maxTotalTurns: 60,
   stallGraceMs: 3000,
+  maxSessionInputTokens: 120_000,
 };
 
 export interface SwarmState {
@@ -256,6 +262,17 @@ export type LedgerEvent =
         profile: string;
         model?: string;
         reason?: string;
+      };
+    })
+  | (LedgerEventBase & {
+      type: "MemberSessionRotated";
+      payload: {
+        memberName: string;
+        previousSessionRef: SessionRef | null;
+        sessionInputTokens: number;
+        maxSessionInputTokens: number;
+        reason: "session_token_limit";
+        turnId: string;
       };
     })
   | (LedgerEventBase & {

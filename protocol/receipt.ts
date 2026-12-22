@@ -111,6 +111,9 @@ export function writeTurnContextFile(params: {
       brief: params.member.brief,
       taskSlice: params.member.taskSlice,
       owns: params.member.owns,
+      sessionInputTokens: params.member.sessionInputTokens ?? 0,
+      sessionRotationCount: params.member.sessionRotationCount ?? 0,
+      maxSessionInputTokens: params.swarm.limits.maxSessionInputTokens,
     },
     turn: {
       turnId: params.turn.turnId,
@@ -118,6 +121,18 @@ export function writeTurnContextFile(params: {
       causalHop: params.turn.causalHop,
       triggerPostSeqs: params.turn.triggerPostSeqs,
     },
+    checkpointHandoff:
+      params.turn.handoffMode === "checkpoint_handoff"
+        ? {
+            reason: "session_token_limit",
+            rotationCount: params.member.sessionRotationCount ?? 0,
+            maxSessionInputTokens: params.swarm.limits.maxSessionInputTokens,
+            brief: params.member.brief,
+            taskSlice: params.member.taskSlice,
+            recentProgressPosts: getMemberRecentPosts(params.swarm, params.member.name, 5),
+            workspaceSummary: params.workspaceSummary,
+          }
+        : undefined,
     roster: Object.values(params.swarm.members).map((m) => ({
       name: m.name,
       role: m.role,
@@ -216,6 +231,26 @@ export function buildTurnPrompt(params: {
       `- @${m.name} (${m.role}, profile=${m.profile}, state=${m.state}, workspace=${m.workspaceMode}${m.branchName ? `:${m.branchName}` : ""})`,
   );
   sections.push(`Active Roster:\n${rosterLines.join("\n")}`);
+
+  if (mode === "checkpoint_handoff") {
+    const recentSelfPosts = getMemberRecentPosts(swarm, member.name, 5);
+    const rotationNo = member.sessionRotationCount ?? 1;
+    sections.push(
+      [
+        "=== CHECKPOINT HANDOFF PACKET (SESSION COMPACTION ROTATION) ===",
+        `Your previous runtime session was rotated by the kernel after crossing the session input-token threshold (limit=${swarm.limits.maxSessionInputTokens}, rotation #${rotationNo}).`,
+        "A fresh session context has been started to avoid context bloat. Continue seamlessly from this checkpoint.",
+        `Member Brief: ${member.brief}`,
+        ...(member.taskSlice ? [`Assigned Task Slice: ${member.taskSlice}`] : []),
+        `Recent Progress Posts by @${member.name}:`,
+        formatPostsSection(recentSelfPosts),
+        workspaceSummary
+          ? `Workspace Git State (branch=${workspaceSummary.branch || "n/a"}):\nStatus:\n${workspaceSummary.statusShort || "(clean)"}\nDiff stat:\n${workspaceSummary.diffStat || "(none)"}`
+          : "Workspace Git State: (unavailable)",
+        "=== END CHECKPOINT HANDOFF PACKET ===",
+      ].join("\n"),
+    );
+  }
 
   if (mode === "portable_handoff") {
     const sourceName = member.forkFrom && member.turnCount === 0 ? member.forkFrom : member.name;

@@ -33,6 +33,7 @@ export interface AgentTurnInput {
   turnToken: string;
   model?: string;
   sessionRef: SessionRef | null;
+  sessionRotationCount?: number;
   forkSessionRef?: SessionRef | null;
   signal?: AbortSignal;
 }
