@@ -473,7 +473,17 @@ describe("Round 3: OS Sandboxing, Live SSE Streaming, Snapshot Compaction & Host
           },
         });
         assert.equal(shareRun.code, 0, `share commit failed: ${shareRun.stderr}`);
-        assert.equal(shareRun.stderr.trim(), "", `unexpected git stderr: ${shareRun.stderr}`);
+        if (process.platform === "darwin") {
+          assert.equal(shareRun.stderr.trim(), "", `unexpected git stderr: ${shareRun.stderr}`);
+        } else {
+          // On Linux bwrap, .git/ root stays read-only (protecting HEAD/config/hooks) while loose branch
+          // refs & objects are writable; Git 2.56+ may emit a non-fatal packed-refs.lock notice on commit.
+          const unexpectedStderr = shareRun.stderr
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0 && !/packed-refs\.lock.*Read-only file system/i.test(line));
+          assert.deepEqual(unexpectedStderr, [], `unexpected git stderr: ${shareRun.stderr}`);
+        }
         const commits = git(repoDir, ["rev-list", "--oneline", `HEAD..${wt1.branchName}`]);
         assert.match(commits, /sandboxed share commit/);
 

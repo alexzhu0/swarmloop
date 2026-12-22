@@ -259,6 +259,16 @@ export function provisionWorkspace(input: ProvisionWorkspaceInput): ProvisionedW
 
   runGit(rootReal, ["clone", "--shared", parentReal, workspaceDir]);
   runGit(workspaceDir, ["checkout", "-B", branchName]);
+  for (const key of ["user.name", "user.email", "commit.gpgsign"]) {
+    try {
+      const value = runGit(parentReal, ["config", "--local", "--get", key]);
+      if (value) {
+        runGit(workspaceDir, ["config", "--local", key, value]);
+      }
+    } catch {
+      // ignore keys not configured locally on parent repo
+    }
+  }
   return {
     workspaceMode: "branch",
     workspacePath: resolveRealPath(workspaceDir),
