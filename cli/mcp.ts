@@ -129,7 +129,7 @@ export const MCP_TOOLS = [
   {
     name: "swarm_board",
     description:
-      "Interact with the shared swarm message board: post updates with @mentions to wake sleeping members, read board history since a sequence number, or ask a human approval card ('批奏折') and pause at zero idle cost.",
+      "Interact with the shared swarm message board: post updates with @mentions to wake sleeping members, read board history since a sequence number, or request a human approval card and pause at zero idle cost.",
     inputSchema: {
       type: "object",
       properties: {

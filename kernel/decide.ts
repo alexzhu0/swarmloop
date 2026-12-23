@@ -836,8 +836,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
       const isCircuitCard = card.kind === "circuit_breaker";
       const isCompleteChoice =
         isCircuitCard &&
-        (command.selectedOption.includes("结束") ||
-          command.selectedOption.toLowerCase().includes("stop") ||
+        (command.selectedOption.toLowerCase().includes("stop") ||
           command.selectedOption.toLowerCase().includes("complete"));
       const isCoordinatorChoice =
         isCircuitCard &&
@@ -933,9 +932,9 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
           title: `Circuit Breaker Tripped (${breakerReason})`,
           text: breakerDetail,
           options: [
-            "放行并重置跳数 (+8)",
-            "仅唤醒 Coordinator 收敛总结",
-            "结束 Swarm",
+            "Resume & Extend Budget (+8 hops)",
+            "Wake Coordinator to Converge",
+            "Stop & Complete Swarm",
           ],
           status: "open",
           kind: "circuit_breaker",
@@ -1283,7 +1282,7 @@ export function decide(state: StoreState, command: KernelCommand, meta: CommandM
         memberName: "coordinator",
         title: "Swarm Stalled — Human Guidance Needed",
         text: `Coordinator remained idle after kernel stall notice without delegating or completing the swarm. Diagnosis: ${diagnosisText}`,
-        options: ["唤醒 Coordinator 继续推进", "结束 Swarm"],
+        options: ["Wake Coordinator to Continue", "Stop & Complete Swarm"],
         status: "open",
         kind: "stall_escalation",
         createdAtMs: meta.nowMs,

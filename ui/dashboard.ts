@@ -1,6 +1,6 @@
 export function renderDashboardHtml(): string {
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -288,7 +288,7 @@ export function renderDashboardHtml(): string {
 
     <section>
       <div class="section-title">
-        <span>批奏折 · Human Approval Cards</span>
+        <span>Human Approval Cards</span>
         <span id="openCardsCount">0 open</span>
       </div>
       <div class="scroll" id="cardsList"></div>

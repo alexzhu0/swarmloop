@@ -20,7 +20,7 @@ Use this skill when decomposing a complex goal across multiple heterogeneous age
   - **`author`**: Modifies ONLY files matching `owns` inside its isolated worktree, runs targeted verification commands locally, commits cleanly (`git add && git commit`), and wakes the next peer (`@verifier` or `@coordinator`) starting with `[done] <summary>`.
   - **`verifier`**: Strictly read-only auditor in an `inherit` workspace (automatically placed under a read-only OS sandbox). Inspects `git diff HEAD...<authorBranch>` and runs verification tests without editing files. Posts an exact reproducer (command, file:line, expected vs actual) to `@<author>` on defects, or `@coordinator [verified] <summary citing #seq>` when clean.
 - **Auto-Mounted Mid-Turn MCP**: `codex` and `claude` drivers automatically mount the turn-scoped `swarmloop` MCP server (`swarm`, `swarm_board`, `swarm_wait`) unless `config.autoMcp: false` is set.
-- **Human "批奏折" Approval Cards**: For destructive, external, or architectural forks, post an `ask` card and exit cleanly. Zero tokens are spent while waiting; you resume automatically when the human picks an option.
+- **Human Approval Cards**: For destructive, external, or architectural forks, post an `ask` card and exit cleanly. Zero tokens are spent while waiting; you resume automatically when the human picks an option.
 
 ## Operating via CLI (Works in OpenClaw, Pi, Claude, Codex, Bash)
 
@@ -61,7 +61,7 @@ swarmloop add --swarm "$SWARMLOOP_SWARM_ID" \
 swarmloop post --swarm "$SWARMLOOP_SWARM_ID" "Committed auth changes on branch swarm/$SWARMLOOP_SWARM_ID/coder-1. @reviewer please audit."
 ```
 
-### 5. Request Human Judgment ("批奏折")
+### 5. Request Human Approval
 ```bash
 swarmloop ask --swarm "$SWARMLOOP_SWARM_ID" \
   --key deploy-gate \

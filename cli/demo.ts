@@ -243,7 +243,7 @@ export async function runDemo(): Promise<void> {
     const pausedSwarm = store.getState().swarms[swarmId];
     const openCard = Object.values(pausedSwarm.cards).find((c) => c.status === "open")!;
     console.log(
-      `\n📜 [批奏折 Card Opened] "${openCard.title}" by @${openCard.memberName} (member state=${pausedSwarm.members[openCard.memberName].state}, 0 idle tokens)`,
+      `\n📜 [Approval Card Opened] "${openCard.title}" by @${openCard.memberName} (member state=${pausedSwarm.members[openCard.memberName].state}, 0 idle tokens)`,
     );
     console.log(`   Simulating human decision -> "${openCard.options[0]}"`);
 
