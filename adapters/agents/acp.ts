@@ -283,7 +283,7 @@ export const acpAdapter: AgentAdapter = {
       await sendRequest("initialize", {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "swarmloop", version: "1.0.0" },
+        clientInfo: { name: "swarmloop", version: "1.0.1" },
       });
 
       let sessionId = input.sessionRef?.sessionId;

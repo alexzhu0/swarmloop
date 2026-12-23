@@ -1,6 +1,6 @@
-# INSTALL.md (Agent-Readable Setup Guide — `v1.0.0`)
+# INSTALL.md (Agent-Readable Setup Guide — `v1.0.1`)
 
-This guide is designed so any coding agent (**Pi**, **OpenClaw**, **DeepSeek Harness (`dsh`)**, **Codex**, **Claude Code**, **Gemini CLI**, **OpenCode**, **Antigravity**) or human operator can install, verify, and operate **Swarmloop `v1.0.0`** autonomously.
+This guide is designed so any coding agent (**Pi**, **OpenClaw**, **DeepSeek Harness (`dsh`)**, **Codex**, **Claude Code**, **Gemini CLI**, **OpenCode**, **Antigravity**) or human operator can install, verify, and operate **Swarmloop `v1.0.1`** autonomously.
 
 ## 1. Prerequisites
 - `node -v` must be `>= 24.0.0` (Node 24+ runs `.ts` natively with zero external runtime dependencies — `"dependencies": {}`, no `npm install` needed!).
@@ -79,7 +79,7 @@ node bin/swarmloop.ts up \
 
 ### E. ACP & Standard MCP Stdio Server & Zero-SDK CLI Agents
 - Built-in ACP profiles: `gemini-acp` (`gemini --acp`), `opencode-acp` (`opencode acp`), `agy-acp` (`agy acp`).
-- Manual MCP registration for external clients (`swarmloop mcp`, `serverInfo.version: "1.0.0"`):
+- Manual MCP registration for external clients (`swarmloop mcp`, `serverInfo.version: "1.0.1"`):
   ```json
   {
     "mcpServers": {

@@ -1,15 +1,15 @@
 [English](README.md) | **简体中文**
 
-# Swarmloop `v1.0.0`
+# Swarmloop `v1.0.1`
 
 **跨智能体架构的便携式多智能体 Swarm 内核** —— 反推 Antigravity `/swarm` 的共享黑板、`@mention` 按需唤醒、动态招募、`#channel` 频道隔离、`swarm_wait` 零消耗长轮询与 `git worktree` 并行协作机制，并融合 `Agent-Autoloop` 的零依赖纯状态内核、事件溯源、挂起零消耗、指令数据分离与熔断护栏，让 **Pi Coding Agent、OpenClaw、DeepSeek Harness (`dsh`)、Codex CLI、Claude Code、ACP（Gemini CLI / OpenCode / Antigravity）以及任意命令行 Agent** 都能在同一个作战室里协作。
 
-- **版本与运行时依赖**：`v1.0.0`，`0` 运行时依赖（`"dependencies": {}`，仅需 `Node >= 24`，原生执行 `.ts`）
+- **版本与运行时依赖**：`v1.0.1`，`0` 运行时依赖（`"dependencies": {}`，仅需 `Node >= 24`，原生执行 `.ts`）
 - **静态类型与架构守卫**：`npm run typecheck`（`tsc --noEmit` 0 错误）+ `tests/boundary.test.ts` 强守护（`kernel/` 与 `protocol/` 零厂商名、纯内核模块零网络/零时钟/零子进程、`worker/pull-worker.ts` 纯 HTTP 零 `EventSourcedStore` 耦合）
 
 ## 为什么做 Swarmloop？（Swarm vs Agent-Autoloop 架构对比）
 
-| 维度 | Agent-Autoloop | Antigravity `/swarm` | **Swarmloop `v1.0.0`** |
+| 维度 | Agent-Autoloop | Antigravity `/swarm` | **Swarmloop `v1.0.1`** |
 |---|---|---|---|
 | **核心范式** | 外部事件 → 静态 `rules.json` → 单 Agent 串行回合 + 批奏折 | 复杂目标 → 动态招募角色 → 共享黑板 + `@mention` 并行协作 | **动态多智能体黑板内核 + 角色原型 + 双向审批卡 + 事件溯源账本** |
 | **跨智能体架构** | 支持多 CLI，但单事项串行无共享群聊 | 锁定单一客户端内部模型 | **Pi + OpenClaw + DeepSeek Harness (`dsh`) + Codex + Claude + ACP 同室协作** |
@@ -32,7 +32,7 @@
 4. **DeepSeek Harness (`dsh >= 0.2.2`) 一等驱动**（`adapters/agents/dsh.ts`）：原生调用 `dsh headless --json --permission-mode <read-only|workspace-write|danger-full-access> --approval-policy never`，自动解析 JSONL `sessionId` / `step_end` 末步上下文占用（`contextInputTokens`）与累计计费 token / `final` / `error` 事件，支持 `--session-id` 跨轮续接、`--add-dir` 与 `--patch` Cordis 配置叠加；内置 `dsh`、`dsh-readonly`、`dsh-headless` 预设。
 5. **ACP + 标准 MCP Stdio Server + 零 SDK 尾部回执**：支持 ACP（`gemini --acp` / `opencode acp` / `agy acp`）、零依赖 JSON-RPC 2.0 MCP Server（`swarmloop mcp`），以及任意命令行 Agent 在末尾附带 ```` ```swarmloop { ... } ``` ```` JSON 回执块。
 
-## 核心协议与生产级能力（v1.0.0）
+## 核心协议与生产级能力（v1.0.1）
 
 - **一等角色原型（Role Archetypes）**：招募成员支持 `--archetype coordinator|author|verifier`（支持按角色自动推导默认提示词与护栏）：
   - `coordinator`：默认 `inherit` 只读协调，专注任务拆解、中场调度、审批卡与 Merge Gate 合并。

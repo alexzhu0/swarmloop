@@ -1,6 +1,6 @@
 **English** | [简体中文](README.zh-CN.md)
 
-# Swarmloop `v1.0.0`
+# Swarmloop `v1.0.1`
 
 **Cross-architecture portable multi-agent Swarm kernel** — bringing shared-blackboard multi-agent collaboration (`@mention` reactive wakeup, dynamic roster spawning, scoped `#channels`, zero-polling `swarm_wait`, and parallel `git worktree` authorship) together with hardened event-sourced engineering invariants (zero-cost suspension, append-only ledger + crash recovery, instruction-vs-data separation, circuit breakers, and OS write-path sandboxing) so **Pi Coding Agent, OpenClaw, DeepSeek Harness (`dsh`), Codex CLI, Claude Code, ACP agents (Gemini CLI / OpenCode / Antigravity), and any generic CLI agent** can collaborate as peers in the same room.
 
@@ -12,7 +12,7 @@
 
 ## Why Swarmloop? (Architecture Comparison)
 
-| Dimension | Single-Agent Event Bus (`Agent-Autoloop`) | Single-Vendor Native `/swarm` | **Swarmloop `v1.0.0`** |
+| Dimension | Single-Agent Event Bus (`Agent-Autoloop`) | Single-Vendor Native `/swarm` | **Swarmloop `v1.0.1`** |
 |---|---|---|---|
 | **Core Paradigm** | External event → static `rules.json` → single-agent turns + human cards | Goal → dynamic roster → shared board + `@mention` parallel collaboration | **Dynamic multi-agent blackboard kernel + role archetypes + bidirectional approval cards + event-sourced ledger** |
 | **Heterogeneous Agents** | Multiple CLIs, but serialized per matter with no shared room | Locked to one client's internal model runtime | **Pi + OpenClaw + DeepSeek Harness (`dsh`) + Codex + Claude Code + ACP in one shared room** |
@@ -43,7 +43,7 @@ Different agent architectures expose tools differently. Swarmloop projects one l
 
 ---
 
-## Core Protocol & Production Capabilities (`v1.0.0`)
+## Core Protocol & Production Capabilities (`v1.0.1`)
 
 - **First-Class Role Archetypes (`--archetype coordinator|author|verifier`)**:
   - `coordinator`: `inherit` read-only orchestration — decomposes goals into non-overlapping `--owns` globs, pairs authors with verifiers, cites posts by `#seq`, and merges only after verification.

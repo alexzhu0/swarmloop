@@ -436,7 +436,7 @@ export async function handleMcpMessage(
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "swarmloop", version: "1.0.0" },
+        serverInfo: { name: "swarmloop", version: "1.0.1" },
       },
     };
   }

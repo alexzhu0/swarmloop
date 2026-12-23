@@ -11,7 +11,7 @@ import { SwarmHttpClient } from "../protocol/client.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-describe("Phase 4 DX Templates, Local Installer & v1.0.0 Metadata", () => {
+describe("Phase 4 DX Templates, Local Installer & Release Metadata", () => {
   const expectedTemplates: Record<string, string[]> = {
     "codex-dsh-openclaw.json": ["codex", "dsh", "openclaw", "dsh-readonly"],
     "claude-codex-pi.json": ["claude", "pi", "codex"],
@@ -121,12 +121,12 @@ describe("Phase 4 DX Templates, Local Installer & v1.0.0 Metadata", () => {
     }
   });
 
-  it("reports version 1.0.0 consistently across package.json, MCP serverInfo, and ACP clientInfo", async () => {
+  it("reports version 1.0.1 consistently across package.json, MCP serverInfo, and ACP clientInfo", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")) as {
       version: string;
       dependencies?: Record<string, string>;
     };
-    assert.equal(pkg.version, "1.0.0");
+    assert.equal(pkg.version, "1.0.1");
     assert.deepEqual(Object.keys(pkg.dependencies ?? {}), []);
 
     const initRes = await handleMcpMessage(
@@ -136,9 +136,9 @@ describe("Phase 4 DX Templates, Local Installer & v1.0.0 Metadata", () => {
     assert.ok(initRes && initRes.result);
     const serverInfo = (initRes.result as { serverInfo?: { name?: string; version?: string } }).serverInfo;
     assert.equal(serverInfo?.name, "swarmloop");
-    assert.equal(serverInfo?.version, "1.0.0");
+    assert.equal(serverInfo?.version, "1.0.1");
 
     const acpSource = fs.readFileSync(path.join(ROOT, "adapters", "agents", "acp.ts"), "utf8");
-    assert.match(acpSource, /clientInfo:\s*\{\s*name:\s*"swarmloop",\s*version:\s*"1\.0\.0"\s*\}/);
+    assert.match(acpSource, /clientInfo:\s*\{\s*name:\s*"swarmloop",\s*version:\s*"1\.0\.1"\s*\}/);
   });
 });
