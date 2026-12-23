@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { ProfileRegistry } from "../adapters/agents/registry.ts";
 import { registerScriptHandler } from "../adapters/agents/script.ts";
 import { loadOrCreateOperatorToken } from "../cli/main.ts";
-import type { DoctorReport } from "../cli/doctor.ts";
+import { runDoctor, type DoctorReport } from "../cli/doctor.ts";
 import { isLoopbackHost, startKernelHttpServer } from "../kernel/http.ts";
 import {
   CURRENT_SCHEMA_VERSION,
@@ -562,6 +562,56 @@ describe("Phase 1 Engineering Gate Closure", () => {
       assert.equal(resolved.tscPath, tscBinPath);
       assert.equal(resolved.typeRoots, path.join(toolsDir, "node_modules", "@types"));
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("honors SWARMLOOP_TOOLS_DIR override over sibling .tools and marks crashing tsc as not ok in doctor", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmloop-tsc-override-"));
+    const prevToolsDir = process.env.SWARMLOOP_TOOLS_DIR;
+    try {
+      const mainRepo = path.join(tmpDir, "repo");
+      const brokenSiblingTools = path.join(tmpDir, ".tools");
+      const overrideTools = path.join(tmpDir, "linux-tools");
+      const tscBinName = process.platform === "win32" ? "tsc.cmd" : "tsc";
+      const brokenTsc = path.join(brokenSiblingTools, "node_modules", ".bin", tscBinName);
+      const overrideTsc = path.join(overrideTools, "node_modules", ".bin", tscBinName);
+      const overrideTypesNode = path.join(overrideTools, "node_modules", "@types", "node");
+
+      fs.mkdirSync(mainRepo, { recursive: true });
+      fs.mkdirSync(path.dirname(brokenTsc), { recursive: true });
+      fs.mkdirSync(path.dirname(overrideTsc), { recursive: true });
+      fs.mkdirSync(overrideTypesNode, { recursive: true });
+      fs.writeFileSync(brokenTsc, "#!/bin/sh\necho 'Error: missing platform binary' >&2\nexit 1\n", {
+        mode: 0o755,
+      });
+      fs.writeFileSync(overrideTsc, "#!/bin/sh\necho 'Version 7.1.2'\nexit 0\n", {
+        mode: 0o755,
+      });
+
+      delete process.env.SWARMLOOP_TOOLS_DIR;
+      const brokenReport = runDoctor({ repoRoot: mainRepo, pathEnv: "" });
+      assert.equal(brokenReport.tsc.source, "sibling_tools");
+      assert.equal(brokenReport.tsc.ok, false);
+      assert.equal(brokenReport.tsc.version, null);
+
+      process.env.SWARMLOOP_TOOLS_DIR = overrideTools;
+      const resolved = resolveTscToolchain({ repoRoot: mainRepo, pathEnv: "" });
+      assert.equal(resolved.found, true);
+      assert.equal(resolved.source, "env_tools_dir");
+      assert.equal(resolved.tscPath, overrideTsc);
+      assert.equal(resolved.typeRoots, path.join(overrideTools, "node_modules", "@types"));
+
+      const fixedReport = runDoctor({ repoRoot: mainRepo, pathEnv: "" });
+      assert.equal(fixedReport.tsc.source, "env_tools_dir");
+      assert.equal(fixedReport.tsc.ok, true);
+      assert.equal(fixedReport.tsc.version, "Version 7.1.2");
+    } finally {
+      if (prevToolsDir === undefined) {
+        delete process.env.SWARMLOOP_TOOLS_DIR;
+      } else {
+        process.env.SWARMLOOP_TOOLS_DIR = prevToolsDir;
+      }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

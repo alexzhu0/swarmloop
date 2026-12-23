@@ -95,15 +95,16 @@ export function resolveTscToolchain(options?: {
     ? [mainRepoRoot, path.resolve(mainRepoRoot, "../.tools"), path.resolve(mainRepoRoot, ".tools")]
     : [];
 
-  const typeRootCandidates: string[] = [
+  const typeRootCandidates: string[] = [];
+  if (envToolsDir) {
+    typeRootCandidates.push(path.join(path.resolve(envToolsDir), "node_modules", "@types"));
+  }
+  typeRootCandidates.push(
     path.join(localPrefix, "node_modules", "@types"),
     path.join(siblingToolsPrefix, "node_modules", "@types"),
     path.join(repoToolsPrefix, "node_modules", "@types"),
     ...mainRepoPrefixes.map((p) => path.join(p, "node_modules", "@types")),
-  ];
-  if (envToolsDir) {
-    typeRootCandidates.push(path.join(path.resolve(envToolsDir), "node_modules", "@types"));
-  }
+  );
 
   const resolveTypesForPrefix = (preferredPrefix?: string): string | null => {
     const ordered: string[] = [];
@@ -121,7 +122,21 @@ export function resolveTscToolchain(options?: {
     return null;
   };
 
-  // (a) ./node_modules/.bin/tsc
+  // (a) Explicit SWARMLOOP_TOOLS_DIR override (wins over host-OS sibling .tools on shared cross-OS mounts)
+  if (envToolsDir) {
+    const resolvedEnvDir = path.resolve(envToolsDir);
+    const envTsc = path.join(resolvedEnvDir, "node_modules", ".bin", binName);
+    if (isExecutableFile(envTsc)) {
+      return {
+        found: true,
+        tscPath: envTsc,
+        typeRoots: resolveTypesForPrefix(resolvedEnvDir),
+        source: "env_tools_dir",
+      };
+    }
+  }
+
+  // (b) ./node_modules/.bin/tsc
   const localTsc = path.join(localPrefix, "node_modules", ".bin", binName);
   if (isExecutableFile(localTsc)) {
     return {
@@ -132,7 +147,7 @@ export function resolveTscToolchain(options?: {
     };
   }
 
-  // (b) ../.tools/node_modules/.bin/tsc (or ./.tools/node_modules/.bin/tsc, or main repo's sibling .tools for linked worktrees)
+  // (c) ../.tools/node_modules/.bin/tsc (or ./.tools/node_modules/.bin/tsc, or main repo's sibling .tools for linked worktrees)
   for (const prefix of [siblingToolsPrefix, repoToolsPrefix, ...mainRepoPrefixes]) {
     const candidate = path.join(prefix, "node_modules", ".bin", binName);
     if (isExecutableFile(candidate)) {
@@ -141,20 +156,6 @@ export function resolveTscToolchain(options?: {
         tscPath: candidate,
         typeRoots: resolveTypesForPrefix(prefix),
         source: "sibling_tools",
-      };
-    }
-  }
-
-  // (c) SWARMLOOP_TOOLS_DIR/node_modules/.bin/tsc
-  if (envToolsDir) {
-    const resolvedEnvDir = path.resolve(envToolsDir);
-    const envTsc = path.join(resolvedEnvDir, "node_modules", ".bin", binName);
-    if (isExecutableFile(envTsc)) {
-      return {
-        found: true,
-        tscPath: envTsc,
-        typeRoots: resolveTypesForPrefix(resolvedEnvDir),
-        source: "env_tools_dir",
       };
     }
   }

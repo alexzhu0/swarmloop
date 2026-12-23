@@ -87,6 +87,7 @@ function readCommandVersion(binPath: string, args: string[] = ["--version"]): st
       timeout: 5_000,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    if (res.error || res.status !== 0) return null;
     const text = (res.stdout || res.stderr || "").trim();
     if (!text) return null;
     const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0);
